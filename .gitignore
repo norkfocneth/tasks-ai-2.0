@@ -1,0 +1,12 @@
+.gradle/
+**/build/
+local.properties
+*.jks
+.idea/
+*.iml
+.kotlin/
+
+aurora/node_modules/
+
+/tools/command_training/artifacts/
+/tools/command_training/.venv/

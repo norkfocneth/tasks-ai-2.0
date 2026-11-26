@@ -1,0 +1,85 @@
+{"text": "Set an alarm tomorrow morning at 6 AM", "intent": "SET_ALARM", "split": "train"}
+{"text": "Wake me at seven tomorrow", "intent": "SET_ALARM", "split": "train"}
+{"text": "Kal subah 6 baje alarm laga do", "intent": "SET_ALARM", "split": "train"}
+{"text": "Set an alarm for 11 PM tonight", "intent": "SET_ALARM", "split": "train"}
+{"text": "आज शाम पाँच बजे अलार्म लगाओ", "intent": "SET_ALARM", "split": "train"}
+{"text": "मुझे कल सुबह छह बजे जगा देना", "intent": "SET_ALARM", "split": "train"}
+{"text": "Subah paanch ka alarm rakh do", "intent": "SET_ALARM", "split": "train"}
+{"text": "Alarm for tomorrow 6:45 AM", "intent": "SET_ALARM", "split": "train"}
+{"text": "Mere liye alarm set karo at 8 PM", "intent": "SET_ALARM", "split": "train"}
+{"text": "Set two alarms tomorrow", "intent": "SET_ALARM", "split": "eval"}
+{"text": "Kal alarm laga do 7 baje", "intent": "SET_ALARM", "split": "eval"}
+{"text": "रात नौ बजे का अलार्म चाहिए", "intent": "SET_ALARM", "split": "eval"}
+{"text": "Move the alarm to 7 AM", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Reschedule my alarm to 6:45 AM", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Nahi, 6:30 kar do", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Wahi aadha ghanta baad kar do", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "उसको सात बजे कर दो", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Change that alarm to six", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "No, 8 instead", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Alarm ka time badal do 7 baje", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Usko 20 minute baad kar do", "intent": "EDIT_ALARM", "split": "train"}
+{"text": "Please shift my alarm thirty minutes later", "intent": "EDIT_ALARM", "split": "eval"}
+{"text": "उसे साढ़े छह बजे कर दो", "intent": "EDIT_ALARM", "split": "eval"}
+{"text": "Nahin, 9:15 kar do", "intent": "EDIT_ALARM", "split": "eval"}
+{"text": "Cancel my alarm", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Delete the alarm", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Wahi cancel kar do", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Usko band kar do", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "अलार्म रद्द कर दो", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "वो अलार्म हटा दो", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Cancel that alarm", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Remove my morning alarm", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Alarm band karo", "intent": "CANCEL_ALARM", "split": "train"}
+{"text": "Please delete that alarm", "intent": "CANCEL_ALARM", "split": "eval"}
+{"text": "Kal wala alarm cancel karo", "intent": "CANCEL_ALARM", "split": "eval"}
+{"text": "उसे बंद कर दो", "intent": "CANCEL_ALARM", "split": "eval"}
+{"text": "Open Chat GPT", "intent": "OPEN_APP", "split": "train"}
+{"text": "Launch Google Maps", "intent": "OPEN_APP", "split": "train"}
+{"text": "Spotify kholo", "intent": "OPEN_APP", "split": "train"}
+{"text": "Calculator open kar do", "intent": "OPEN_APP", "split": "train"}
+{"text": "गैलरी खोलो", "intent": "OPEN_APP", "split": "train"}
+{"text": "मैप्स खोल दो", "intent": "OPEN_APP", "split": "train"}
+{"text": "Chrome ko khol do", "intent": "OPEN_APP", "split": "train"}
+{"text": "Start Gmail", "intent": "OPEN_APP", "split": "train"}
+{"text": "Open the Clock app", "intent": "OPEN_APP", "split": "train"}
+{"text": "You Tube open karo", "intent": "OPEN_APP", "split": "eval"}
+{"text": "Launch camera", "intent": "OPEN_APP", "split": "eval"}
+{"text": "कैलकुलेटर खोलो", "intent": "OPEN_APP", "split": "eval"}
+{"text": "Search GTA 6 on YouTube", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "YT pe chess opening search karo", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "Look up keyboard shortcuts on YouTube", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "YouTube pe workout videos dikhao", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "यूट्यूब पर गणित खोजो", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "YouTube pe guitar lessons search kar do", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "Find lo-fi music on YouTube", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "यूट्यूब पे ट्रेलर दिखाओ", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "You Tube par Python tutorial dikhao", "intent": "SEARCH_IN_APP", "split": "train"}
+{"text": "Find piano covers in YouTube", "intent": "SEARCH_IN_APP", "split": "eval"}
+{"text": "YT pe exam prep dikhao", "intent": "SEARCH_IN_APP", "split": "eval"}
+{"text": "यूट्यूब पर खाना बनाना सर्च करो", "intent": "SEARCH_IN_APP", "split": "eval"}
+{"text": "Remind me to study at 5 PM", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Remind me in 20 minutes to drink water", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Kal shaam 7 baje workout yaad dila do", "intent": "SET_REMINDER", "split": "train"}
+{"text": "आज शाम पाँच बजे पढ़ाई याद दिला दो", "intent": "SET_REMINDER", "split": "train"}
+{"text": "मुझे कल असाइनमेंट याद दिलाना", "intent": "SET_REMINDER", "split": "train"}
+{"text": "5 pm homework yaad dila dena", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Remind me today at 5:17 PM for workout", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Remind me about the assignment tomorrow", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Mere ko kal subah notes yaad dila do", "intent": "SET_REMINDER", "split": "train"}
+{"text": "Remind me to call home in 10 minutes", "intent": "SET_REMINDER", "split": "eval"}
+{"text": "Kal 9 AM fees yaad dilana", "intent": "SET_REMINDER", "split": "eval"}
+{"text": "मुझे सात बजे फोन करना याद दिला दो", "intent": "SET_REMINDER", "split": "eval"}
+{"text": "How do alarms work", "intent": "NO_ACTION", "split": "train"}
+{"text": "Don't set an alarm", "intent": "NO_ACTION", "split": "train"}
+{"text": "What is YouTube", "intent": "NO_ACTION", "split": "train"}
+{"text": "Kal main 6 baje uthunga", "intent": "NO_ACTION", "split": "train"}
+{"text": "अलार्म कैसे लगाते हैं", "intent": "NO_ACTION", "split": "train"}
+{"text": "No thanks", "intent": "NO_ACTION", "split": "train"}
+{"text": "I saw GTA 6 videos on YouTube", "intent": "NO_ACTION", "split": "train"}
+{"text": "Calculator kya hota hai", "intent": "NO_ACTION", "split": "train"}
+{"text": "Do not open Spotify", "intent": "NO_ACTION", "split": "train"}
+{"text": "Can you explain how to set a reminder", "intent": "NO_ACTION", "split": "train"}
+{"text": "I might set an alarm later", "intent": "NO_ACTION", "split": "eval"}
+{"text": "YouTube mat kholo", "intent": "NO_ACTION", "split": "eval"}
+{"text": "क्या मेरे पास पहले से अलार्म है", "intent": "NO_ACTION", "split": "eval"}
