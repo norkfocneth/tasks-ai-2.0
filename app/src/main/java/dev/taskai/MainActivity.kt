@@ -222,8 +222,9 @@ fun TaskScreen(vm: AssistantVM = viewModel(), islandRequest: Int = 0,
     }
     BackHandler(enabled = page != "Home" && dialog.isEmpty() && plan == null) { page = "Home" }
     Box(Modifier.fillMaxSize()) {
-        if (!night) PearlAtmosphere(quiet = page != "Home")
-        else if (page == "Home") AuroraHomeBackground() else Atmosphere()
+        if (page == "Home") AuroraHomeBackground()
+        else if (!night) PearlAtmosphere(quiet = true)
+        else Atmosphere()
         Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),

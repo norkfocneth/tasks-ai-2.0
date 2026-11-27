@@ -40,11 +40,11 @@ internal val SweptGlassShape = GenericShape { size, _ ->
 @Composable
 fun Modifier.pearlGlass(shape: Shape, selected: Boolean = false): Modifier {
     val dark = Night.current
-    val stops = if (dark) listOf(Color(0xEB272831), Color(0xB5212129))
-        else if (selected) listOf(Color(0xFAFFFFFF), Color(0xB9E2FAF8))
-        else listOf(Color(0xDDFFFFFF), Color(0x83F4F8FF), Color(0xC9FFF8F1))
-    val rim = if (dark) listOf(Color(0x77575465), Color(0x41403C47))
-        else listOf(Color.White, Color(0x80ADC5D4), Color(0xEFFFFFFF))
+    val stops = if (dark) listOf(Color(0xE0252734), Color(0xAE1B1C25))
+        else if (selected) listOf(Color(0xFAFFFFFF), Color(0xC2E4FAF8))
+        else listOf(Color(0xE6FFFFFF), Color(0x9EF4F8FF), Color(0xD2FFF9F4))
+    val rim = if (dark) listOf(Color(0x887C839E), Color(0x3D403C47), Color(0x526EAAB6))
+        else listOf(Color.White, Color(0x90B9D2DF), Color(0xF5FFFFFF))
     return clip(shape).background(Brush.linearGradient(stops))
         .border(1.dp, Brush.linearGradient(rim), shape)
 }

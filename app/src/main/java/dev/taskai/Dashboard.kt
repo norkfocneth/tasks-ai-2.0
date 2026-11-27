@@ -1,9 +1,12 @@
 package dev.taskai
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.core.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,27 +77,43 @@ fun Home(
     }
     val hour = now.hour
     val greeting = when(hour) { in 5..11 -> "Good morning"; in 12..17 -> "Good afternoon"; else -> "Good evening" }
-    val appear = remember { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(Unit) { appear.animateTo(1f, androidx.compose.animation.core.tween(220)) }
+    val motion = remember { ValueAnimator.areAnimatorsEnabled() }
+    val appear = remember { Animatable(if (motion) 0f else 1f) }
+    val cardsAppear = remember { Animatable(if (motion) 0f else 1f) }
+    val briefAppear = remember { Animatable(if (motion) 0f else 1f) }
+    LaunchedEffect(motion) {
+        if (motion) {
+            val ease = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
+            appear.animateTo(1f, tween(240, easing = ease))
+            cardsAppear.animateTo(1f, tween(240, easing = ease))
+            briefAppear.animateTo(1f, tween(260, easing = ease))
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=24.dp),
             horizontalAlignment=Alignment.CenterHorizontally) {
             ComposingOrb()
             Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).graphicsLayer {
                 alpha = appear.value
-                translationY = (1f - appear.value) * 8.dp.toPx()
+                translationY = (1f - appear.value) * 7.dp.toPx()
             }) {
                 Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM")), style=MaterialTheme.typography.labelLarge, color=ink.copy(.68f))
                 Text("$greeting,\nArnav",fontSize=34.sp,lineHeight=37.sp,letterSpacing=(-1.4).sp,fontWeight=FontWeight.Medium,color=ink)
             }
-            Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-                Glass(Modifier.weight(1f).clickable { action("Chat") }) {
+            Row(
+                modifier = Modifier.graphicsLayer {
+                    alpha = cardsAppear.value
+                    translationY = (1f - cardsAppear.value) * 8.dp.toPx()
+                },
+                horizontalArrangement=Arrangement.spacedBy(10.dp),
+            ) {
+                Glass(Modifier.weight(1f).pressSpring { action("Chat") }) {
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center) {
                         Icon(Icons.Outlined.ChatBubbleOutline,null,tint=cyan,modifier=Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp)); Text("Chat",fontWeight=FontWeight.Medium)
                     }
                 }
-                Glass(Modifier.weight(1f).clickable { action("Memory page") }) {
+                Glass(Modifier.weight(1f).pressSpring { action("Memory page") }) {
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center) {
                         Icon(Icons.Outlined.Layers,null,tint=rose,modifier=Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp)); Text("Memory",fontWeight=FontWeight.Medium)
@@ -103,7 +122,10 @@ fun Home(
             }
             Spacer(Modifier.height(12.dp))
             val shape = RoundedCornerShape(34.dp)
-            Column(Modifier.fillMaxWidth().pearlGlass(shape).padding(horizontal = 18.dp, vertical = 12.dp),
+            Column(Modifier.fillMaxWidth().graphicsLayer {
+                alpha = briefAppear.value
+                translationY = (1f - briefAppear.value) * 10.dp.toPx()
+            }.pearlGlass(shape).padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalArrangement=Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     Text("Aaj ka Brief",Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=24.sp)
@@ -139,11 +161,60 @@ fun Home(
 
 @Composable
 private fun ComposingOrb() {
+    val motion = remember { ValueAnimator.areAnimatorsEnabled() }
+    val pulse = if (motion) {
+        rememberInfiniteTransition(label = "Orb halo").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(4200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+            label = "Halo scale",
+        )
+    } else null
+    val night = Night.current
     Box(Modifier.fillMaxWidth().height(120.dp),contentAlignment=Alignment.Center) {
-        Box(Modifier.size(174.dp)
-            .background(Brush.radialGradient(listOf(cyan.copy(if(Night.current) .22f else .16f),rose.copy(.10f),Color.Transparent)),CircleShape))
+        Box(
+            Modifier.size(184.dp)
+                .graphicsLayer {
+                    val p = pulse?.value ?: 0.5f
+                    val s = 0.96f + p * 0.08f
+                    scaleX = s
+                    scaleY = s
+                    alpha = 0.85f + p * 0.15f
+                }
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            cyan.copy(if (night) .24f else .20f),
+                            rose.copy(if (night) .14f else .12f),
+                            Color.Transparent,
+                        )
+                    ),
+                    CircleShape,
+                )
+        )
         Orb(112.dp,animated=true,style=OrbStyle.Composing)
     }
+}
+
+@Composable
+private fun Modifier.pressSpring(onClick: () -> Unit): Modifier {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.975f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
+        label = "Card press",
+    )
+    return this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .clickable(
+            interactionSource = interaction,
+            indication = LocalIndication.current,
+            onClick = onClick,
+        )
 }
 
 @Composable
