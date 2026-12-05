@@ -159,6 +159,32 @@ def main() -> None:
     out_bin.write_bytes(matrix.tobytes())
     print(f"Precomputed {matrix.shape} MiniLM KB vectors -> {out_bin}")
 
+    # Also precompute 384-dim MiniLM vectors for dialogue_bank.json if present
+    dlg_path = ASSETS_AI / "dialogue_bank.json"
+    if dlg_path.exists():
+        dlg_cards = json.loads(dlg_path.read_text(encoding="utf-8"))
+        dlg_vecs: list[np.ndarray] = []
+        for card in dlg_cards:
+            doc_text = " . ".join(
+                [
+                    card.get("mood", ""),
+                    " ".join(card.get("tags", [])),
+                    " ; ".join(card.get("queries", [])),
+                    expand_for_semantic(" ".join(card.get("variants_hi", [])[:1])),
+                    " ".join(card.get("variants_en", [])[:1]),
+                ]
+            )
+            ids = tokenize_xlmr(doc_text, vocab_scores, vocab_ids, max_len=160)
+            input_ids = np.array([ids], dtype=np.int64)
+            mask = np.ones_like(input_ids, dtype=np.int64)
+            type_ids = np.zeros_like(input_ids, dtype=np.int64)
+            out = sess.run(None, {"input_ids": input_ids, "attention_mask": mask, "token_type_ids": type_ids})[0]
+            dlg_vecs.append(mean_pool_and_norm(out, mask)[0])
+        dlg_mat = np.vstack(dlg_vecs).astype(np.float32)
+        dlg_bin = ASSETS_AI / "dialogue_bank_minilm.bin"
+        dlg_bin.write_bytes(dlg_mat.tobytes())
+        print(f"Precomputed {dlg_mat.shape} MiniLM Dialogue vectors -> {dlg_bin}")
+
     # Quick semantic retrieval sanity check
     q = "kal exam hai jaldi revise kaise karu"
     q_ids = tokenize_xlmr(expand_for_semantic(q), vocab_scores, vocab_ids, max_len=128)

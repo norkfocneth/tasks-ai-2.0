@@ -24,4 +24,29 @@ class DeadlinesTest {
         }
         assertEquals(listOf(10L,5L,2L,1L,0L),offsets)
     }
+
+    @Test fun preservesLocationStripsAwayAndParsesIndianBajeClock() {
+        val gate = requireNotNull(Deadlines.parse("my GATE exam is 1 month away at IIT Delhi", "Exam", now))
+        assertEquals("Exam", gate.kind)
+        assertTrue("Expected venue preserved in '${gate.title}'", gate.title.contains("at IIT Delhi"))
+        assertFalse("Expected 'away' stripped in '${gate.title}'", gate.title.contains("away", ignoreCase = true))
+        assertEquals(now.toLocalDate().plusMonths(1), Instant.ofEpochMilli(gate.due!!).atZone(now.zone).toLocalDate())
+
+        val dbms30 = requireNotNull(Deadlines.parse("DBMS exam in 30 days at LH-1", "Exam", now))
+        assertTrue("Expected 'at LH-1' preserved in '${dbms30.title}'", dbms30.title.contains("at LH-1"))
+
+        val kalExam = requireNotNull(Deadlines.parse("kal subah 7 baje mera DBMS exam hai in Room 204", "Exam", now))
+        val zdt = Instant.ofEpochMilli(kalExam.due!!).atZone(now.zone)
+        assertEquals(now.toLocalDate().plusDays(1), zdt.toLocalDate())
+        assertEquals(7, zdt.hour)
+        assertEquals(0, zdt.minute)
+        assertTrue("Expected 'in Room 204' preserved in '${kalExam.title}'", kalExam.title.contains("in Room 204"))
+
+        val idiom = requireNotNull(Deadlines.parse("parso dophar sawa 2 baje OS assignment submission", null, now))
+        assertEquals("Assignment", idiom.kind)
+        val idiomZdt = Instant.ofEpochMilli(idiom.due!!).atZone(now.zone)
+        assertEquals(now.toLocalDate().plusDays(2), idiomZdt.toLocalDate())
+        assertEquals(14, idiomZdt.hour)
+        assertEquals(15, idiomZdt.minute)
+    }
 }

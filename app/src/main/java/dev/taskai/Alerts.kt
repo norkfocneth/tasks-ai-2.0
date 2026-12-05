@@ -2,22 +2,76 @@ package dev.taskai
 
 import android.app.*
 import android.content.*
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.*
-import kotlinx.coroutines.launch
 import dev.taskai.domain.SpokenReminder
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+data class ActiveSpokenAlert(
+    val id: Long,
+    val title: String,
+    val due: Long,
+    val isRecurring: Boolean,
+    val triggeredAt: Long,
+)
 
 object Alerts {
     const val channel = "reminders"
     private const val voiceChannel = "voice_alarms"
     const val voiceKind = dev.taskai.domain.DeviceCommands.scheduledAlarm
+
+    private val _activeProactiveAlert = MutableStateFlow<ActiveSpokenAlert?>(null)
+    val activeProactiveAlert: StateFlow<ActiveSpokenAlert?> = _activeProactiveAlert.asStateFlow()
+
+    private val _exactAlarmPromptNeeded = MutableStateFlow(false)
+    val exactAlarmPromptNeeded: StateFlow<Boolean> = _exactAlarmPromptNeeded.asStateFlow()
+
+    fun dismissExactAlarmPrompt() {
+        _exactAlarmPromptNeeded.value = false
+    }
+
+    fun clearActiveProactiveAlert(id: Long? = null) {
+        if (id == null || _activeProactiveAlert.value?.id == id) {
+            _activeProactiveAlert.value = null
+        }
+    }
+
+    suspend fun syncActiveProactiveAlert(app: TaskApp) {
+        val existing = _activeProactiveAlert.value
+        if (existing != null) {
+            val row = app.rows.get(existing.id)
+            if (row != null && !row.done && row.lastTriggeredAt != null) return
+            _activeProactiveAlert.value = null
+        }
+        val now = System.currentTimeMillis()
+        val pendingTriggered = app.rows.activeSpokenRows()
+            .filter { !it.done && it.lastTriggeredAt != null && (now - it.lastTriggeredAt) in 0L..7_200_000L }
+            .maxByOrNull { it.lastTriggeredAt ?: 0L }
+            ?: return
+        _activeProactiveAlert.value = ActiveSpokenAlert(
+            id = pendingTriggered.id,
+            title = app.openBodySafe(pendingTriggered.id, pendingTriggered.body),
+            due = pendingTriggered.due ?: pendingTriggered.lastTriggeredAt!!,
+            isRecurring = pendingTriggered.recurrenceRule == "DAILY",
+            triggeredAt = pendingTriggered.lastTriggeredAt!!,
+        )
+    }
+
     fun canScheduleVoice(ctx: Context): Boolean {
         val alarms = ctx.getSystemService(AlarmManager::class.java)
-        return android.os.Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms()
+        return Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms()
     }
 
     fun canNotifyVoice(ctx: Context): Boolean {
@@ -28,11 +82,24 @@ object Alerts {
     }
 
     fun scheduleVoice(ctx: Context, id: Long, time: Long) {
-        val show = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE)
-        ctx.getSystemService(AlarmManager::class.java).setAlarmClock(AlarmManager.AlarmClockInfo(time, show),
-            token(ctx, id, time, "voice_alarm"))
+        val show = PendingIntent.getActivity(
+            ctx,
+            0,
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val alarms = ctx.getSystemService(AlarmManager::class.java)
+        try {
+            alarms.setAlarmClock(
+                AlarmManager.AlarmClockInfo(time, show),
+                token(ctx, id, time, "voice_alarm"),
+            )
+        } catch (e: SecurityException) {
+            _exactAlarmPromptNeeded.value = true
+            throw e
+        }
     }
+
     private val lock = Mutex()
 
     private fun alarmContext(app: TaskApp) =
@@ -55,8 +122,10 @@ object Alerts {
 
     suspend fun changeDeviceAlarm(app: TaskApp, id: Long, expected: Long, due: Long?) = lock.withLock {
         val row = app.rows.get(id)
-        check(row != null && row.kind == voiceKind && !row.done && !row.notified &&
-            row.due == expected && expected > System.currentTimeMillis()) {
+        check(
+            row != null && row.kind == voiceKind && !row.done && !row.notified &&
+                row.due == expected && expected > System.currentTimeMillis()
+        ) {
             "That alarm changed or already rang. Please select it again."
         }
         val alarms = app.getSystemService(AlarmManager::class.java)
@@ -80,7 +149,10 @@ object Alerts {
 
     suspend fun createDeviceAlarm(app: TaskApp, due: Long) = lock.withLock {
         require(due > System.currentTimeMillis()) { "That alarm time has passed." }
-        check(canScheduleVoice(app)) { "Allow exact alarms before setting a Task AI alarm." }
+        check(canScheduleVoice(app)) {
+            _exactAlarmPromptNeeded.value = true
+            "Allow exact alarms before setting a Task AI alarm."
+        }
         check(canNotifyVoice(app)) { "Enable audible Voice alarms notifications before setting a Task AI alarm." }
         val existing = app.rows.pendingVoiceAlarm(due)
         val id = existing ?: app.add(voiceKind, "Task AI alarm", due)
@@ -96,18 +168,39 @@ object Alerts {
 
     fun scheduleSpoken(ctx: Context, id: Long, at: Long) {
         val alarm = ctx.getSystemService(AlarmManager::class.java)
-        alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, maxOf(at, System.currentTimeMillis() + 500),
-            token(ctx, id, at, "speak"))
+        val targetAt = maxOf(at, System.currentTimeMillis() + 500)
+        val pi = token(ctx, id, at, "speak")
+        if (canScheduleVoice(ctx)) {
+            val show = PendingIntent.getActivity(
+                ctx,
+                0,
+                Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+            try {
+                alarm.setAlarmClock(AlarmManager.AlarmClockInfo(targetAt, show), pi)
+                return
+            } catch (_: SecurityException) {
+                _exactAlarmPromptNeeded.value = true
+            }
+        } else if (Build.VERSION.SDK_INT >= 31) {
+            _exactAlarmPromptNeeded.value = true
+        }
+        runCatching { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetAt, pi) }
     }
 
-    suspend fun createSpoken(app: TaskApp, title: String, due: Long) = lock.withLock {
+    suspend fun createSpoken(
+        app: TaskApp,
+        title: String,
+        due: Long,
+        recurrenceRule: String? = null,
+    ): Long = lock.withLock {
         require(due > System.currentTimeMillis()) { "Choose a future time." }
-        check(canScheduleVoice(app)) { "Allow exact alarms in Settings → Spoken reminders." }
-        check(NotificationManagerCompat.from(app).areNotificationsEnabled()) { "Allow notifications to use spoken reminders." }
-        val id = app.add(SpokenReminder.kind, title, due)
+        val id = app.add(SpokenReminder.kind, title, due, recurrenceRule = recurrenceRule)
         try {
             scheduleSpoken(app, id, due)
             runCatching { app.brain.recordItemCreated(id, SpokenReminder.kind, title, due) }
+            id
         } catch (e: Exception) {
             app.rows.finish(id, "Scheduling failed")
             throw e
@@ -116,7 +209,6 @@ object Alerts {
 
     suspend fun rescheduleSpoken(app: TaskApp, id: Long, due: Long) = lock.withLock {
         require(due > System.currentTimeMillis()) { "Choose a future time." }
-        require(canScheduleVoice(app)) { "Allow exact alarms in Settings → Spoken reminders." }
         val row = app.rows.get(id)
         check(row != null && !row.done && row.kind == SpokenReminder.kind) { "That reminder is no longer active." }
         val old = row.nextAlert ?: requireNotNull(row.due)
@@ -128,22 +220,55 @@ object Alerts {
             }
             cancelSpoken(app, id, old)
         }
+        clearActiveProactiveAlert(id)
         ReminderSpeechService.stopReminder(id)
         NotificationManagerCompat.from(app).cancel("task-$id", 1)
     }
 
+    suspend fun snoozeSpoken(app: TaskApp, id: Long): Long? = lock.withLock {
+        val row = app.rows.get(id) ?: return@withLock null
+        if (row.done || row.kind != SpokenReminder.kind) return@withLock null
+        val old = row.nextAlert ?: row.due
+        val next = System.currentTimeMillis() + SpokenReminder.interval
+        if (app.rows.snoozeSpoken(id, next) == 0) return@withLock null
+        if (old != null && old != next) cancelSpoken(app, id, old)
+        scheduleSpoken(app, id, next)
+        runCatching { app.brain.recordItemSnoozed(SpokenReminder.kind) }
+        clearActiveProactiveAlert(id)
+        ReminderSpeechService.stopReminder(id)
+        NotificationManagerCompat.from(app).cancel("task-$id", 1)
+        next
+    }
+
     suspend fun restoreSpoken(app: TaskApp, id: Long) = lock.withLock {
         val row = app.rows.get(id) ?: return@withLock
-        if (row.done || row.kind != SpokenReminder.kind || !canScheduleVoice(app)) return@withLock
+        if (row.done || row.kind != SpokenReminder.kind) return@withLock
         (row.nextAlert ?: row.due)?.let { scheduleSpoken(app, id, it) }
     }
 
     suspend fun finishSpoken(app: TaskApp, id: Long): Boolean = lock.withLock {
         val row = app.rows.get(id) ?: return@withLock false
         if (row.done || row.kind != SpokenReminder.kind) return@withLock false
-        app.rows.finish(id, "Done")
-        runCatching { app.brain.recordItemCompleted(id, row.kind, app.vault.open(row.body), row.due, skipped = false) }
-        (row.nextAlert ?: row.due)?.let { cancelSpoken(app, id, it) }
+        val title = app.openBodySafe(row.id, row.body)
+        val prevAlert = row.nextAlert ?: row.due
+        if (row.recurrenceRule == "DAILY" && row.due != null) {
+            val zone = ZoneId.systemDefault()
+            val nowZdt = ZonedDateTime.now(zone)
+            var nextDue = Instant.ofEpochMilli(row.due).atZone(zone)
+            do {
+                nextDue = nextDue.plusDays(1)
+            } while (!nextDue.isAfter(nowZdt))
+            val nextDueMs = nextDue.toInstant().toEpochMilli()
+            app.rows.advanceRecurringSpoken(id, nextDueMs)
+            if (prevAlert != null && prevAlert != nextDueMs) cancelSpoken(app, id, prevAlert)
+            runCatching { scheduleSpoken(app, id, nextDueMs) }
+            runCatching { app.brain.recordItemCompleted(id, row.kind, title, row.due, skipped = false) }
+        } else {
+            app.rows.finish(id, "Done")
+            runCatching { app.brain.recordItemCompleted(id, row.kind, title, row.due, skipped = false) }
+            prevAlert?.let { cancelSpoken(app, id, it) }
+        }
+        clearActiveProactiveAlert(id)
         ReminderSpeechService.stopReminder(id)
         NotificationManagerCompat.from(app).cancel("task-$id", 1)
         true
@@ -157,30 +282,57 @@ object Alerts {
         val row = app.rows.get(id) ?: return@withLock null
         if (row.done || row.kind != SpokenReminder.kind || (row.nextAlert ?: row.due) != at) return@withLock null
         val repeat = row.nextAlert != null
-        val next = System.currentTimeMillis() + SpokenReminder.interval
-        if (app.rows.advanceSpoken(id, at, next) == 0) return@withLock null
+        val now = System.currentTimeMillis()
+        val next = now + SpokenReminder.interval
+        if (app.rows.markSpokenTriggered(id, at, next, now) == 0) return@withLock null
         val repeatScheduled = runCatching { scheduleSpoken(app, id, next) }.isSuccess
-        val title = app.vault.open(row.body)
-        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java)
-            .setAction(MainActivity.OPEN_SPOKEN_REMINDER)
-            .setData(Uri.parse("taskai://spoken/$id")).putExtra("spoken_id", id)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val title = app.openBodySafe(row.id, row.body)
+        _activeProactiveAlert.value = ActiveSpokenAlert(
+            id = id,
+            title = title,
+            due = row.due ?: at,
+            isRecurring = row.recurrenceRule == "DAILY",
+            triggeredAt = now,
+        )
+        val open = PendingIntent.getActivity(
+            app,
+            0,
+            Intent(app, MainActivity::class.java)
+                .setAction(MainActivity.OPEN_SPOKEN_REMINDER)
+                .setData(Uri.parse("taskai://spoken/$id")).putExtra("spoken_id", id)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val nm = NotificationManagerCompat.from(app)
         if (nm.areNotificationsEnabled()) {
-            nm.notify("task-$id", 1, NotificationCompat.Builder(app, channel)
-                .setSmallIcon(R.drawable.orb_notification).setContentTitle("Spoken reminder")
-                .setContentText(title).setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(open)
-                .addAction(0, "Done", token(app, id, at, "done"))
-                .addAction(0, "Snooze 5 min", token(app, id, at, "spoken_snooze"))
-                .addAction(0, "Pick a time", open)
-                .setSubText(if (repeatScheduled) "Repeats until done" else "Repeat needs exact alarm access")
-                .build())
+            nm.notify(
+                "task-$id",
+                1,
+                NotificationCompat.Builder(app, channel)
+                    .setSmallIcon(R.drawable.orb_notification)
+                    .setContentTitle(if (row.recurrenceRule == "DAILY") "Daily spoken reminder" else "Spoken reminder")
+                    .setContentText(title)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                    .setOnlyAlertOnce(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setContentIntent(open)
+                    .addAction(0, "Done · Thanks", token(app, id, at, "done"))
+                    .addAction(0, "Snooze 5 min", token(app, id, at, "spoken_snooze"))
+                    .addAction(0, "Pick time", open)
+                    .setSubText(if (repeatScheduled) "Repeats every 5 min until done" else "Open app to manage repeat")
+                    .build(),
+            )
         }
-        val lead = if (repeat) "Hello sir, checking in." else "Hello sir."
-        val reminder = if (title.equals("work out", true) || title.equals("workout", true))
-            "It's time for your workout." else "Reminder: $title."
+        val lead = run {
+            val prefix = GuardianManager.savedUserName(app)?.let { "Hey $it" } ?: "Hey"
+            if (repeat) "$prefix, checking in." else "$prefix,"
+        }
+        val reminder = if (title.equals("work out", true) || title.equals("workout", true)) {
+            "It's time for your workout."
+        } else {
+            "Reminder: $title."
+        }
         "$lead $reminder Mark it done, or choose another time."
     }
 
@@ -192,9 +344,13 @@ object Alerts {
         val sound = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
         ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(voiceChannel, "Voice alarms", NotificationManager.IMPORTANCE_HIGH).apply {
-                setSound(sound, android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_ALARM).build())
-            })
+                setSound(
+                    sound,
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ALARM).build(),
+                )
+            }
+        )
     }
 
     private fun token(ctx: Context, id: Long, time: Long, action: String): PendingIntent {
@@ -213,19 +369,28 @@ object Alerts {
     }
 
     fun schedule(ctx: Context, id: Long, time: Long) {
-        ctx.getSystemService(AlarmManager::class.java)
-            .setAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                maxOf(System.currentTimeMillis() + 500, time),
-                token(ctx, id, time, "deliver"),
-            )
+        val alarms = ctx.getSystemService(AlarmManager::class.java)
+        val targetAt = maxOf(System.currentTimeMillis() + 500, time)
+        val pi = token(ctx, id, time, "deliver")
+        if (canScheduleVoice(ctx)) {
+            val show = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            try {
+                alarms.setAlarmClock(AlarmManager.AlarmClockInfo(targetAt, show), pi)
+                return
+            } catch (_: SecurityException) {
+                _exactAlarmPromptNeeded.value = true
+            }
+        } else if (Build.VERSION.SDK_INT >= 31) {
+            _exactAlarmPromptNeeded.value = true
+        }
+        runCatching { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetAt, pi) }
     }
 
     suspend fun finish(app: TaskApp, id: Long, skip: Boolean = false) =
         lock.withLock {
             app.rows.get(id)?.let { row ->
-                app.rows.finish(id, if(skip) "Skipped" else if(row.kind=="Hackathon") "Registered" else "Done")
-                runCatching { app.brain.recordItemCompleted(id, row.kind, app.vault.open(row.body), row.due, skipped = skip) }
+                app.rows.finish(id, if (skip) "Skipped" else if (row.kind == "Hackathon") "Registered" else "Done")
+                runCatching { app.brain.recordItemCompleted(id, row.kind, app.openBodySafe(row.id, row.body), row.due, skipped = skip) }
                 (row.nextAlert ?: row.due)?.let {
                     app.getSystemService(AlarmManager::class.java)
                         .cancel(token(app, id, it, if (row.kind == voiceKind) "voice_alarm" else "deliver"))
@@ -235,9 +400,16 @@ object Alerts {
         }
 
     suspend fun handle(app: TaskApp, id: Long, time: Long, action: String) {
+        if (action == "lock_capture") {
+            CaptureStore.lockIn(app, id)
+            return
+        }
+        if (action == "dismiss_capture") {
+            CaptureStore.dismiss(app, id)
+            return
+        }
         if (action == "spoken_snooze") {
-            runCatching { app.brain.recordItemSnoozed(SpokenReminder.kind) }
-            runCatching { rescheduleSpoken(app, id, System.currentTimeMillis() + SpokenReminder.interval) }
+            snoozeSpoken(app, id)
             return
         }
         if (action == "done" || action == "skip") {
@@ -249,11 +421,12 @@ object Alerts {
             val staged = r.kind in dev.taskai.domain.Deadlines.kinds
             if (r.done || (if (staged) r.nextAlert else r.due) != time) return
             val nm = NotificationManagerCompat.from(app)
+            val bodyText = app.openBodySafe(r.id, r.body)
             if (r.kind == voiceKind && action == "voice_alarm") {
                 if (!r.notified && canNotifyVoice(app)) {
                     val notification = NotificationCompat.Builder(app, voiceChannel)
                         .setSmallIcon(R.drawable.orb_notification).setContentTitle("Task AI alarm")
-                        .setContentText(app.vault.open(r.body)).setCategory(NotificationCompat.CATEGORY_ALARM)
+                        .setContentText(bodyText).setCategory(NotificationCompat.CATEGORY_ALARM)
                         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true)
                         .addAction(0, "Dismiss", token(app, id, time, "done")).build()
                     nm.notify("task-$id", 1, notification)
@@ -282,24 +455,52 @@ object Alerts {
                         Intent(app, MainActivity::class.java),
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
+                val countdown = if (staged) dev.taskai.domain.Deadlines.countdown(requireNotNull(r.due)) else ""
                 val builder =
                     NotificationCompat.Builder(app, channel)
                         .setSmallIcon(R.drawable.orb_notification)
-                        .setContentTitle(if (staged) r.kind + " · " + dev.taskai.domain.Deadlines.countdown(requireNotNull(r.due)) else "Task AI reminder")
-                        .setContentText(app.vault.open(r.body))
+                        .setContentTitle(if (staged) r.kind + " · " + countdown else "Task AI reminder")
+                        .setContentText(bodyText)
                         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                         .setContentIntent(open)
                         .setAutoCancel(true)
-                        .addAction(0, if(r.kind == "Hackathon") "Registered" else "Done", token(app, id, time, "done"))
-                if (r.kind=="Hackathon") builder.addAction(0,"Skip",token(app,id,time,"skip"))
+                        .addAction(0, if (r.kind == "Hackathon") "Registered" else "Done", token(app, id, time, "done"))
+                if (r.kind == "Hackathon") builder.addAction(0, "Skip", token(app, id, time, "skip"))
                 if (!staged) builder.addAction(0, "Snooze 10 min", token(app, id, time, "snooze"))
                 nm.notify("task-$id", 1, builder.build())
                 if (staged) {
-                    val next = dev.taskai.domain.Deadlines.next(requireNotNull(r.due), maxOf(time,System.currentTimeMillis()))
-                    if (app.rows.advance(id,time,next)>0 && next != null) schedule(app,id,next)
+                    val next = dev.taskai.domain.Deadlines.next(requireNotNull(r.due), maxOf(time, System.currentTimeMillis()))
+                    if (app.rows.advance(id, time, next) > 0 && next != null) schedule(app, id, next)
+                    speakAdvanceDeadlineIfAudible(app, bodyText, countdown)
                 } else app.rows.notified(id, time)
+            } else if (staged) {
+                val next = dev.taskai.domain.Deadlines.next(requireNotNull(r.due), maxOf(time, System.currentTimeMillis()))
+                if (app.rows.advance(id, time, next) > 0 && next != null) schedule(app, id, next)
+                speakAdvanceDeadlineIfAudible(app, bodyText, dev.taskai.domain.Deadlines.countdown(requireNotNull(r.due)))
             }
         }
+    }
+
+    private fun speakAdvanceDeadlineIfAudible(app: TaskApp, bodyText: String, countdown: String) {
+        val audio = app.getSystemService(AudioManager::class.java)
+        val notifMgr = app.getSystemService(NotificationManager::class.java)
+        val dnd = notifMgr.currentInterruptionFilter
+        val audible = audio.ringerMode == AudioManager.RINGER_MODE_NORMAL &&
+            (dnd == NotificationManager.INTERRUPTION_FILTER_ALL || dnd == NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
+        if (!audible) return
+        val cleanBody = bodyText.replace('\n', ' ').replace("·", ",").replace(Regex("""\s+"""), " ").trim()
+        if (cleanBody.isBlank()) return
+        val prefix = GuardianManager.savedUserName(app)?.let { "Hey $it," } ?: "Hey,"
+        val spokenLine = when {
+            countdown.equals("Aaj", true) -> "$prefix your $cleanBody is today."
+            countdown.equals("Kal", true) -> "$prefix your $cleanBody is tomorrow."
+            countdown.endsWith("din", true) -> {
+                val days = countdown.removeSuffix("din").trim()
+                "$prefix your $cleanBody is in $days days."
+            }
+            else -> "$prefix reminder for $cleanBody."
+        }
+        ReminderSpeechService.speakText(app, spokenLine)
     }
 }
 
@@ -344,8 +545,10 @@ class DueReceiver : BroadcastReceiver() {
             val id = i.getLongExtra("id", -1)
             val due = i.getLongExtra("due", 0)
             val started = runCatching {
-                androidx.core.content.ContextCompat.startForegroundService(ctx,
-                    Intent(ctx, ReminderSpeechService::class.java).putExtra("id", id).putExtra("due", due))
+                androidx.core.content.ContextCompat.startForegroundService(
+                    ctx,
+                    Intent(ctx, ReminderSpeechService::class.java).putExtra("id", id).putExtra("due", due),
+                )
             }.isSuccess
             if (!started) {
                 val pending = goAsync()
@@ -359,8 +562,28 @@ class DueReceiver : BroadcastReceiver() {
             val pending = goAsync()
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 try {
-                    Alerts.handle(ctx.applicationContext as TaskApp, i.getLongExtra("id", -1),
-                        i.getLongExtra("due", 0), "voice_alarm")
+                    Alerts.handle(
+                        ctx.applicationContext as TaskApp,
+                        i.getLongExtra("id", -1),
+                        i.getLongExtra("due", 0),
+                        "voice_alarm",
+                    )
+                } finally {
+                    pending.finish()
+                }
+            }
+            return
+        }
+        if (i.action == "deliver") {
+            val pending = goAsync()
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                try {
+                    Alerts.handle(
+                        ctx.applicationContext as TaskApp,
+                        i.getLongExtra("id", -1),
+                        i.getLongExtra("due", 0),
+                        "deliver",
+                    )
                 } finally {
                     pending.finish()
                 }

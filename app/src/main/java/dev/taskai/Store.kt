@@ -8,9 +8,12 @@ import android.util.Base64
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.*
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
 
@@ -26,6 +29,8 @@ data class RowData(
     val notified: Boolean = false,
     val nextAlert: Long? = null,
     val outcome: String? = null,
+    val recurrenceRule: String? = null,
+    val lastTriggeredAt: Long? = null,
 )
 
 data class Entry(
@@ -35,6 +40,8 @@ data class Entry(
     val due: Long?,
     val done: Boolean,
     val outcome: String? = null,
+    val recurrenceRule: String? = null,
+    val lastTriggeredAt: Long? = null,
 )
 
 @Dao
@@ -61,8 +68,23 @@ interface Rows {
     @Query("UPDATE RowData SET nextAlert=:next WHERE kind='Spoken reminder' AND id=:id AND done=0 AND COALESCE(nextAlert,due)=:expected")
     suspend fun advanceSpoken(id: Long, expected: Long, next: Long): Int
 
-    @Query("UPDATE RowData SET due=:time, nextAlert=NULL WHERE kind='Spoken reminder' AND id=:id AND done=0")
+    @Query("UPDATE RowData SET nextAlert=:next, lastTriggeredAt=:triggeredAt WHERE kind='Spoken reminder' AND id=:id AND done=0 AND COALESCE(nextAlert,due)=:expected")
+    suspend fun markSpokenTriggered(id: Long, expected: Long, next: Long, triggeredAt: Long): Int
+
+    @Query("UPDATE RowData SET nextAlert=:nextAlert, lastTriggeredAt=NULL WHERE kind='Spoken reminder' AND id=:id AND done=0")
+    suspend fun snoozeSpoken(id: Long, nextAlert: Long): Int
+
+    @Query("UPDATE RowData SET due=:time, nextAlert=NULL, lastTriggeredAt=NULL WHERE kind='Spoken reminder' AND id=:id AND done=0")
     suspend fun rescheduleSpoken(id: Long, time: Long): Int
+
+    @Query("UPDATE RowData SET due=:nextDue, nextAlert=NULL, lastTriggeredAt=NULL, notified=0, done=0 WHERE kind='Spoken reminder' AND id=:id AND done=0")
+    suspend fun advanceRecurringSpoken(id: Long, nextDue: Long): Int
+
+    @Query("SELECT * FROM RowData WHERE kind='Spoken reminder' AND done=0")
+    suspend fun activeSpokenRows(): List<RowData>
+
+    @Query("SELECT * FROM RowData WHERE kind IN ('Memory','Profile')")
+    suspend fun memoryRows(): List<RowData>
 
     @Insert suspend fun insert(row: RowData): Long
 
@@ -76,10 +98,14 @@ interface Rows {
 
     @Query("DELETE FROM RowData WHERE id=:id AND kind IN ('Memory','Profile')") suspend fun forget(id: Long)
 
+    @Query("DELETE FROM RowData WHERE id=:id AND kind='Captured'") suspend fun dismissCaptured(id: Long)
+
+    @Query("SELECT * FROM RowData WHERE kind='Captured' AND done=0 ORDER BY id DESC") suspend fun activeCaptures(): List<RowData>
+
     @Query("DELETE FROM RowData WHERE kind IN ('You','Assistant')") suspend fun clearChat()
 }
 
-@Database(entities = [RowData::class], version = 2, exportSchema = true)
+@Database(entities = [RowData::class], version = 3, exportSchema = true)
 abstract class TaskDb : RoomDatabase() {
     abstract fun rows(): Rows
 }
@@ -119,45 +145,103 @@ class Vault {
     }
 }
 
-internal val deadlineMigration = object : androidx.room.migration.Migration(1,2) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE RowData ADD COLUMN nextAlert INTEGER")
-                db.execSQL("ALTER TABLE RowData ADD COLUMN outcome TEXT")
-            }
-        }
+internal val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE RowData ADD COLUMN recurrenceRule TEXT")
+        db.execSQL("ALTER TABLE RowData ADD COLUMN lastTriggeredAt INTEGER")
+    }
+}
+
+internal val deadlineMigration = object : androidx.room.migration.Migration(1, 3) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE RowData ADD COLUMN nextAlert INTEGER")
+        db.execSQL("ALTER TABLE RowData ADD COLUMN outcome TEXT")
+        db.execSQL("ALTER TABLE RowData ADD COLUMN recurrenceRule TEXT")
+        db.execSQL("ALTER TABLE RowData ADD COLUMN lastTriggeredAt INTEGER")
+    }
+}
 
 class TaskApp : Application(), androidx.work.Configuration.Provider {
     override val workManagerConfiguration by lazy { androidx.work.Configuration.Builder().build() }
-    val db by lazy { Room.databaseBuilder(this, TaskDb::class.java, "taskai.db").addMigrations(
-        deadlineMigration
-    ).build() }
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val decryptCache = ConcurrentHashMap<Pair<Long, String>, String>()
+
+    val db by lazy {
+        Room.databaseBuilder(this, TaskDb::class.java, "taskai.db")
+            .addMigrations(deadlineMigration, MIGRATION_2_3)
+            .build()
+    }
     val vault by lazy { Vault() }
     val gemini by lazy { Gemini(this) }
     internal val brain by lazy { LocalBrainCoordinator(this) }
     val rows
         get() = db.rows()
 
-    val entries
-        get() =
-            rows
-                .watch()
-                .map { all ->
-                    all.map { Entry(it.id, it.kind, vault.open(it.body), it.due, it.done, it.outcome) }
-                }
-                .flowOn(Dispatchers.IO)
+    internal fun openBodySafe(id: Long, cipher: String): String {
+        val key = id to cipher
+        decryptCache[key]?.let { return it }
+        val plain = runCatching { vault.open(cipher) }.getOrElse { return "" }
+        if (decryptCache.size > 1024) {
+            val iter = decryptCache.keys.iterator()
+            var removed = 0
+            while (iter.hasNext() && removed < 256) {
+                iter.next()
+                iter.remove()
+                removed++
+            }
+        }
+        decryptCache[key] = plain
+        return plain
+    }
 
-    suspend fun add(kind: String, text: String, due: Long? = null): Long =
+    val entries: StateFlow<List<Entry>> by lazy {
+        rows
+            .watch()
+            .map { all ->
+                all.map {
+                    Entry(
+                        id = it.id,
+                        kind = it.kind,
+                        text = openBodySafe(it.id, it.body),
+                        due = it.due,
+                        done = it.done,
+                        outcome = it.outcome,
+                        recurrenceRule = it.recurrenceRule,
+                        lastTriggeredAt = it.lastTriggeredAt,
+                    )
+                }
+            }
+            .flowOn(Dispatchers.IO)
+            .stateIn(appScope, SharingStarted.Eagerly, emptyList())
+    }
+
+    suspend fun add(
+        kind: String,
+        text: String,
+        due: Long? = null,
+        recurrenceRule: String? = null,
+    ): Long =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            rows.insert(RowData(kind = kind, body = vault.seal(text), due = due))
+            rows.insert(
+                RowData(
+                    kind = kind,
+                    body = vault.seal(text),
+                    due = due,
+                    recurrenceRule = recurrenceRule,
+                )
+            )
         }
 
     override fun onCreate() {
         super.onCreate()
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob()+Dispatchers.IO).launch {
-            listOf("gemma.task","qwen3.litertlm").forEach { java.io.File(noBackupFilesDir,it).delete() }
-            java.io.File(filesDir,"gemma.task").delete()
-            java.io.File(filesDir,"qwen3.litertlm").delete()
-            runCatching { brain.warmUpEmbedder() }
+        GuardianManager.hydrate(this)
+        appScope.launch {
+            listOf("gemma.task", "qwen3.litertlm", "taskai_minilm_q8.onnx").forEach {
+                java.io.File(noBackupFilesDir, it).delete()
+            }
+            java.io.File(filesDir, "gemma.task").delete()
+            java.io.File(filesDir, "qwen3.litertlm").delete()
+            runCatching { brain.ensureReady() }
         }
         Alerts.channels(this)
         RestoreWorker.enqueue(this)

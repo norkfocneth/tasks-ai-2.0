@@ -3,6 +3,7 @@ package dev.taskai
 import android.animation.ValueAnimator
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -50,70 +51,104 @@ internal fun Chat(entries: List<Entry>, busy: Boolean, vm: AssistantVM, onStarte
     LaunchedEffect(anchor) {
         if (lastPrompt >= 0) list.scrollToItem(lastPrompt)
     }
-    LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 16.dp),
-        state = list,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 10.dp),
-    ) {
-        if (messages.isEmpty()) item("empty") {
-            Glass(Modifier.fillMaxWidth()) {
-                Text("How can I help?", style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.height(5.dp))
-                Text("Ask a question, plan your day or attach a datesheet.", color = ink.copy(.75f))
-                TextButton(onClick = { onStarter("Remind me today at ") }) { Text("Set a reminder") }
-                TextButton(onClick = { onStarter("Help me plan my study session for ") }) { Text("Plan a study session") }
-            }
-        }
-        itemsIndexed(messages, key = { _, msg ->
-            outgoing?.takeIf { it.savedId == msg.id }?.entry?.id ?: msg.id
-        }) { index, msg ->
-            val mine = msg.kind == "You"
-            if (mine) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Column(Modifier.widthIn(max = 340.dp)
-                        .pearlGlass(RoundedCornerShape(24.dp), selected = true)
-                        .padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Text("You", style = MaterialTheme.typography.labelMedium, color = cyan)
-                        SelectionContainer { Text(msg.text, color = ink) }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 16.dp),
+            state = list,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(top = 10.dp, bottom = 12.dp),
+        ) {
+            if (messages.isEmpty()) item("empty") {
+                Glass(Modifier.fillMaxWidth()) {
+                    Text("How can I help?", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(5.dp))
+                    Text("Ask a question, set a daily or one-time reminder, or attach a datesheet — 100% private on this phone.", color = ink.copy(.78f))
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { onStarter("Remind me today at ") }) { Text("Set a reminder") }
+                        TextButton(onClick = { onStarter("Help me plan my study session for ") }) { Text("Plan a study session") }
                     }
                 }
-            } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Orb(
-                        42.dp,
-                        animated = index == messages.lastIndex,
-                        style = OrbStyle.Listening,
-                    )
-                    Column(Modifier.weight(1f).pearlGlass(RoundedCornerShape(24.dp)).padding(13.dp)) {
-                        Text("Task AI", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
-                        val reveal = sentId != null && sentId == promptId &&
-                            index == lastPrompt + 1
-                        val ready = ReplyReveal(msg.text, reveal)
-                        if (ready) Row {
-                            TextButton(onClick = { voice.read(msg) }) {
-                                Text(if (voice.active.value == msg.id) "Stop" else "Read aloud")
+            }
+            itemsIndexed(messages, key = { _, msg ->
+                outgoing?.takeIf { it.savedId == msg.id }?.entry?.id ?: msg.id
+            }) { index, msg ->
+                val mine = msg.kind == "You"
+                if (mine) {
+                    Row(
+                        Modifier.fillMaxWidth().animateItem(
+                            fadeInSpec = tween(200, easing = EaseOutExpo),
+                            placementSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                        ),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Column(
+                            Modifier.widthIn(max = 360.dp)
+                                .pearlGlass(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 24.dp, bottomEnd = 8.dp), selected = true)
+                                .padding(horizontal = 15.dp, vertical = 12.dp)
+                        ) {
+                            Text("You", style = MaterialTheme.typography.labelMedium, color = cyan, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(2.dp))
+                            SelectionContainer { Text(msg.text, color = ink) }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().animateItem(
+                            fadeInSpec = tween(220, easing = EaseOutExpo),
+                            placementSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Orb(
+                            40.dp,
+                            animated = index == messages.lastIndex,
+                            style = OrbStyle.Listening,
+                        )
+                        Column(
+                            Modifier.weight(1f)
+                                .widthIn(max = 540.dp)
+                                .pearlGlass(RoundedCornerShape(topStart = 8.dp, topEnd = 24.dp, bottomStart = 24.dp, bottomEnd = 24.dp))
+                                .padding(horizontal = 15.dp, vertical = 13.dp)
+                        ) {
+                            Text("Task AI", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = rose)
+                            Spacer(Modifier.height(4.dp))
+                            val reveal = sentId != null && sentId == promptId && index == lastPrompt + 1
+                            val ready = ReplyReveal(msg.text, reveal)
+                            if (ready) {
+                                Spacer(Modifier.height(2.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        onClick = { voice.read(msg) },
+                                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                    ) {
+                                        Text(if (voice.active.value == msg.id) "Stop" else "Read aloud")
+                                    }
+                                    TextButton(
+                                        onClick = { vm.remember(msg.text) },
+                                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                    ) { Text("Remember") }
+                                }
                             }
-                            TextButton(onClick = { vm.remember(msg.text) }) { Text("Remember") }
                         }
                     }
                 }
             }
-        }
-        if (pending) item("thinking") {
-            Row(
-                Modifier.pearlGlass(RoundedCornerShape(28.dp)).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Orb(50.dp, animated = true, style = OrbStyle.Listening)
-                Text("Thinking…", style = MaterialTheme.typography.bodyMedium)
+            if (pending) item("thinking") {
+                Row(
+                    Modifier.pearlGlass(RoundedCornerShape(28.dp)).padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Orb(44.dp, animated = true, style = OrbStyle.Listening)
+                    Text("Thinking…", style = MaterialTheme.typography.bodyMedium)
+                }
             }
-        }
-        // A short answer still leaves enough scroll range to bring its prompt to the top.
-        if (lastPrompt >= 0) item("turn-space") {
-            Spacer(Modifier.fillParentMaxHeight(.96f))
+            // A short answer still leaves enough scroll range to bring its prompt to the top.
+            if (lastPrompt >= 0) item("turn-space") {
+                Spacer(Modifier.fillParentMaxHeight(.96f))
+            }
         }
     }
 }
@@ -145,8 +180,11 @@ private fun ReplyReveal(reply: String, animate: Boolean): Boolean {
             val last = (floor(frame).toInt() + 1).coerceIn(first, count)
             for (i in first until last) {
                 val fade = ((frame - i) / 4f).coerceIn(0f, 1f)
-                addStyle(SpanStyle(color = lerp(tint, textColor, fade).copy(alpha = fade)),
-                    ends.getOrElse(i - 1) { 0 }, ends[i])
+                addStyle(
+                    SpanStyle(color = lerp(tint, textColor, fade).copy(alpha = fade)),
+                    ends.getOrElse(i - 1) { 0 },
+                    ends[i],
+                )
             }
             val hidden = ends.getOrElse(last - 1) { 0 }
             if (hidden < reply.length) addStyle(SpanStyle(color = Color.Transparent), hidden, reply.length)

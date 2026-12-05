@@ -21,6 +21,7 @@ KB_CARDS = [
         ],
         "hinglish": "Jab kaam start karne ka mann na kare, toh 5-Minute Rule use karo: sirf 5 minute ke liye ek chhota step (jaise file kholna ya pehla question padhna) shuru karo. Momentum aate hi resistance toot jaata hai. Chaho toh main abhi 25 minute ka focus reminder laga doon?",
         "en": "Use the 5-Minute Rule: commit to just one tiny step for 5 minutes (open the file or solve one question). Once momentum starts, resistance drops. Want me to set a 25-minute focus reminder?",
+        "offer": {"kind": "Spoken reminder", "title": "25-min focus sprint", "minutes": 25},
     },
     {
         "id": "kb_exam_last_day",
@@ -63,6 +64,7 @@ KB_CARDS = [
         ],
         "hinglish": "Agar aankhein band ho rahi hain toh 20 minute ka power nap + thanda paani best hai, lekin agar exam kal subah hai toh 5.5–6 ghante ki neend lena all-nighter se 10x better hota hai — bina neend ke brain recall block kar deta hai. Abhi 20 min nap ka alarm lagayein?",
         "en": "If you are crashing mid-session, a 20-minute power nap plus water beats forcing blurry reading. Before an exam, 6 hours of sleep outperforms an all-nighter because sleep is required for recall and focus.",
+        "offer": {"kind": "Voice alarm", "title": "Power nap", "minutes": 20},
     },
     {
         "id": "kb_exam_stress",

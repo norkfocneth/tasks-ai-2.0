@@ -14,25 +14,18 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class LocalBrainIntegrationTest {
     @Test
-    fun androidAssetsLoadTokenizeAndRunFullOfflineRagAndPatterns() {
+    fun androidAssetsLoadAndRunFullOfflineRagAndPatterns() {
         val ctx = ApplicationProvider.getApplicationContext<Application>()
         val assets = ctx.assets
 
-        // 1. Verify bundled MiniLM Unigram tokenizer & model files are packaged cleanly in APK assets
-        val tokenizer = assets.open("ai/embedder/unigram_vocab.tsv").use { UnigramTokenizer.load(it) }
-        val ids = tokenizer.encode("padhai mein mann nahi lag raha yaar")
-        assertEquals(0L, ids.first())
-        assertEquals(2L, ids.last())
-        assertEquals(11, ids.size)
+        // 1. Verify bloated 118 MB ONNX embedder assets were removed
+        val embedderAssets = runCatching { assets.list("ai/embedder")?.toList().orEmpty() }.getOrDefault(emptyList())
+        assertTrue("Expected ai/embedder assets to be removed, found: $embedderAssets", embedderAssets.isEmpty())
 
-        assets.open("ai/embedder/model_quantized.onnx").use { stream ->
-            val header = ByteArray(16)
-            assertEquals(16, stream.read(header))
-        }
-
-        // 2. Load real exported lexicon, intent model, SVD embedder, and MiniLM-vectorized RAG KB
+        // 2. Load real exported lexicon, intent model, mood classifier, SVD embedder, and MiniLM-vectorized KB + dialogue bank
         HinglishNormalizer.loadLexicon(assets.open("ai/lexicon.json").bufferedReader().readText())
         val clf = OfflineIntentClassifier.fromJson(assets.open("ai/intent_model.json").bufferedReader().readText())
+        val moodClf = OfflineIntentClassifier.fromJson(assets.open("ai/mood_model.json").bufferedReader().readText())
         val svd = SvdEmbedder.load(
             assets.open("ai/svd_embedder.json").bufferedReader().readText(),
             assets.open("ai/svd_embedder.bin").readBytes(),
@@ -42,19 +35,23 @@ class LocalBrainIntegrationTest {
                 assets.open("ai/rag_kb.json").bufferedReader().readText(),
                 assets.open("ai/rag_kb_minilm.bin").readBytes(),
             )
+            loadDialogueBank(
+                assets.open("ai/dialogue_bank.json").bufferedReader().readText(),
+                assets.open("ai/dialogue_bank_minilm.bin").readBytes(),
+            )
         }
-        val brain = OfflineBrain(classifier = clf, rag = rag)
+        val brain = OfflineBrain(classifier = clf, rag = rag, moodClassifier = moodClf)
         val now = ZonedDateTime.parse("2026-11-26T22:00:00+05:30[Asia/Kolkata]")
 
         // 3. Conversational memory + alias learning + continual RAG recall
         val r1 = brain.processChat(
-            "Mera naam Arnav hai aur mera goal Google internship crack karna hai. DS matlab Data Structures.",
+            "Mera naam Priya hai aur mera goal Google internship crack karna hai. DS matlab Data Structures.",
             LocalStyle(),
             emptyList(),
             emptyList(),
             now,
         )
-        assertTrue(r1.extractedMemories.any { it.note.contains("Arnav") })
+        assertTrue(r1.extractedMemories.any { it.note.contains("Priya") })
         assertTrue(r1.extractedMemories.any { it.note.contains("Google") })
         assertEquals("Data Structures", rag.aliases()["ds"])
 
@@ -82,5 +79,27 @@ class LocalBrainIntegrationTest {
 
         val profileNotes = MemoryExtractor.extract("I am studying BTech CSE. I prefer studying late at night.", fromProfileSetup = true)
         assertTrue(profileNotes.isNotEmpty())
+
+        // 7. Human dialogue bank + SVD/MiniLM vectors + empathetic mood + offer acceptance
+        val hi1 = brain.processChat("kaise ho", LocalStyle(), emptyList(), emptyList(), now).reply.orEmpty()
+        val hi2 = brain.processChat("kaise ho", LocalStyle(), emptyList(), emptyList(), now).reply.orEmpty()
+        assertTrue(hi1.contains("Priya"))
+        assertNotEquals(hi1, hi2)
+
+        brain.processChat("padhai mein mann nahi lag raha yaar", LocalStyle(), emptyList(), emptyList(), now)
+        val offerPlan = brain.processChat("haan laga do", LocalStyle(), emptyList(), emptyList(), now)
+        assertNotNull(offerPlan.plan)
+        assertEquals(SpokenReminder.kind, offerPlan.plan!!.kind)
+
+        // 8. Verify bundled Silero VAD & fast voice configuration assets
+        val sileroBytes = assets.open("ai/silero_vad.onnx").use { it.readBytes() }
+        assertTrue(sileroBytes.size > 100_000)
+        assertEquals("hinglish-swift-q5_1", OfflineVoice.models.first().id)
+
+        // 9. Verify detectedMood propagation + DialogueState serialization + LocalLlmEngine safe defaults
+        val stressTurn = brain.processChat("bahut tension ho rahi hai kal exam hai", LocalStyle(), emptyList(), emptyList(), now)
+        assertEquals("STRESSED_ANXIOUS", stressTurn.detectedMood)
+        assertFalse(LocalLlmEngine.DEFAULT_SHA256.isBlank())
+        assertEquals(false, LocalLlmEngine.isDownloaded(ctx))
     }
 }

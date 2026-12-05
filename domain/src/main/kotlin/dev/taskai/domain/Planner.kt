@@ -8,12 +8,13 @@ data class Plan(
     val due: Long? = null,
     val targetId: Long? = null,
     val expectedDue: Long? = null,
+    val recurrenceRule: String? = null,
 )
 
 object Planner {
     private val reminder =
         Regex(
-            """remind me (?:to )?(.+?) in (\d{1,5}) (minutes?|hours?|days?)""",
+            """(?:remind(?:\s+me)?|(?:set|add|create)\s+(?:an?\s+)?(?:spoken\s+|voice\s+)?reminder)\s+(?:(?:to|for|about)\s+)?(.+?)\s+in\s+(\d{1,5})\s+(minutes?|hours?|days?)""",
             RegexOption.IGNORE_CASE,
         )
     private val alarm =

@@ -16,8 +16,36 @@ object MemoryExtractor {
         val aliasPair: Pair<String, String>? = null,
     )
 
-    private val nameEn = Regex("""(?i)\b(?:my name is|i am|i'm|call me)\s+([a-z][a-z\s]{1,28}?)(?:[.!,।]| and | aur |$)""")
-    private val nameHi = Regex("""(?i)\b(?:mera naam|मेरा नाम)\s+([a-z\u0900-\u097F][a-z\u0900-\u097F\s]{1,28}?)\s+(?:hai|है)\b""")
+    private val explicitNameEn = Regex("""(?i)\b(?:my name is|call me)\s+([a-z\u0900-\u097F][a-z\u0900-\u097F\s.'-]{0,27}?)(?=\s*(?:[.!,।]| and | aur | from | in | at | based |$))""")
+    private val iAmNameEn = Regex("""(?i)\b(?:i am|i'm)\s+([a-z\u0900-\u097F][a-z\u0900-\u097F\s.'-]{0,27}?)(?=\s*(?:[.!,।]| and | aur | from | in | at | based |$))""")
+    private val structuredName = Regex("""(?i)^name\s*:\s*([a-z\u0900-\u097F][a-z\u0900-\u097F\s.'-]{0,27})$""")
+    private val nameHi = Regex("""(?i)\b(?:mera naam|मेरा नाम)\s+([a-z\u0900-\u097F][a-z\u0900-\u097F\s.'-]{0,27}?)\s+(?:hai|है)\b""")
+    private val locationEn = Regex("""(?i)\b(?:i am from|i'm from|i live in|i stay in|based in)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s,.-]{1,48})""")
+    private val nameTailLocationEn = Regex("""(?i)\b(?:my name is|i am|i'm)\s+(?-i:[A-Z\u0900-\u097F][a-z\u0900-\u097F.'-]{1,24})(?:\s+(?-i:[A-Z\u0900-\u097F][a-z\u0900-\u097F.'-]{1,24}))?\s+(?:from|based in)\s+((?-i:[A-Z\u0900-\u097F])[a-zA-Z\u0900-\u097F\s,.-]{1,40})""")
+    private val locationHi = Regex("""(?i)\b(?:main|mein|मैं)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s,.-]{1,40}?)\s+(?:se hoon|se hun|mein rehta hoon|mein rehti hoon|से हूँ|में रहता हूँ|में रहती हूँ)\b""")
+
+    private val nonNameWords = setOf(
+        "sir", "bro", "bhai", "yaar", "boss", "buddy", "dost", "madam",
+        "bored", "stuck", "sleepy", "hungry", "thirsty", "confused", "happy", "sad", "angry",
+        "anxious", "exhausted", "sick", "ill", "late", "early", "ready", "alone", "sorry",
+        "done", "frustrated", "lost", "depressed", "motivated", "demotivated", "chill",
+        "okay", "ok", "tired", "busy", "stressed", "free", "good", "fine", "great", "well",
+        "bad", "upset", "worried", "scared", "nervous", "excited", "awake", "asleep",
+        "overwhelmed", "drained", "lazy", "unwell", "calm", "relaxed", "tense", "annoyed",
+        "irritated", "disappointed", "proud", "grateful", "thankful", "focused", "distracted",
+        "able", "unable", "sure", "certain", "right", "wrong", "available", "present", "absent",
+        "offline", "online", "here", "there", "home", "back", "out", "away",
+        "a", "an", "the", "my", "your", "his", "her", "this", "that", "it",
+        "not", "very", "so", "really", "quite", "too", "super", "totally", "literally", "just",
+        "still", "already", "also", "almost", "nearly", "pretty", "kind", "sort",
+        "from", "in", "at", "on", "to", "for", "with", "about", "as", "by", "of", "into",
+        "going", "coming", "doing", "trying", "feeling", "getting", "having", "looking",
+        "waiting", "thinking", "planning", "preparing", "studying", "working", "building",
+        "learning", "living", "staying", "taking", "making", "running", "eating", "sleeping",
+        "later", "tomorrow", "today", "tonight", "now", "soon", "anytime", "maybe", "please",
+        "thaka", "thaki", "pareshan", "udaas", "khush", "bore", "ready",
+    )
+    private val disallowedFollowUp = Regex("""^\s+(?:with|of|on|to|for|about|as|by|into|onto|because|since|that|which|who|trying|feeling|doing|going)\b""", RegexOption.IGNORE_CASE)
 
     private val studyEn = Regex("""(?i)\b(?:i am studying|i'm studying|i study|i am in|i'm in)\s+([^.!?।]{3,90})""")
     private val studyHi = Regex("""(?i)\b(?:main|mein|मैं)\s+([^.!?।]{3,80}?)\s+(?:padh raha|padh rahi|mein hoon|kar raha|kar rahi|student hoon)\b""")
@@ -95,10 +123,13 @@ object MemoryExtractor {
                 val full = m.groupValues[2].trim()
                 out += ExtractedFact("alias:${short.lowercase(Locale.ROOT)}", "Profile", "$short means $full", listOf("alias", short.lowercase()), 1.3, short to full)
             }
-            (nameHi.find(sent) ?: nameEn.find(sent))?.let { m ->
-                val name = m.groupValues[1].trim()
-                if (name.lowercase() !in setOf("sir", "tired", "busy", "stressed", "free", "good", "fine", "studying", "working", "building")) {
-                    out += ExtractedFact("identity.name", "Profile", "Name: $name", listOf("identity", "name", name.lowercase()), 1.25)
+            extractValidatedName(sent)?.let { name ->
+                out += ExtractedFact("identity.name", "Profile", "Name: $name", listOf("identity", "name", name.lowercase(Locale.ROOT)), 1.25)
+            }
+            (locationHi.find(sent) ?: locationEn.find(sent) ?: nameTailLocationEn.find(sent))?.let { m ->
+                val loc = m.groupValues[1].trim().trimEnd(',', '.', '!', '।')
+                if (loc.length >= 2) {
+                    out += ExtractedFact("context.location", "Profile", "Location: $loc", keywordTags(loc) + "location", 1.15)
                 }
             }
             (studyHi.find(sent) ?: studyEn.find(sent))?.let { m ->
@@ -152,6 +183,44 @@ object MemoryExtractor {
             }
         }
         return out
+    }
+
+    private fun extractValidatedName(sent: String): String? {
+        structuredName.matchEntire(sent)?.let { m ->
+            return validateNameCandidate(m.groupValues[1], requireCapitalized = false)
+        }
+        nameHi.find(sent)?.let { m ->
+            return validateNameCandidate(m.groupValues[1], requireCapitalized = false)
+        }
+        explicitNameEn.find(sent)?.let { m ->
+            val tail = sent.substring((m.range.last + 1).coerceAtMost(sent.length))
+            if (!disallowedFollowUp.containsMatchIn(tail)) {
+                validateNameCandidate(m.groupValues[1], requireCapitalized = false)?.let { return it }
+            }
+        }
+        iAmNameEn.find(sent)?.let { m ->
+            val tail = sent.substring((m.range.last + 1).coerceAtMost(sent.length))
+            if (!disallowedFollowUp.containsMatchIn(tail)) {
+                validateNameCandidate(m.groupValues[1], requireCapitalized = true)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun validateNameCandidate(raw: String, requireCapitalized: Boolean): String? {
+        val candidate = raw.trim().replace(Regex("""\s+"""), " ")
+        if (candidate.length !in 2..28) return null
+        val words = candidate.split(' ').filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 3) return null
+        val firstChar = words[0].first()
+        if (requireCapitalized && firstChar in 'a'..'z') return null
+        if (words.any { it.lowercase(Locale.ROOT).trim('.', '\'', '-') in nonNameWords }) return null
+        if (candidate.any { it.isDigit() }) return null
+        return if (firstChar in 'a'..'z') {
+            words.joinToString(" ") { w -> w.replaceFirstChar { it.uppercase(Locale.ROOT) } }
+        } else {
+            candidate
+        }
     }
 
     fun keywordTags(text: String): List<String> {

@@ -6,15 +6,29 @@ plugins {
 }
 android {
     namespace = "dev.taskai"
-    compileSdk = 35
+    compileSdk = 36
+    ndkVersion = "27.1.12297006"
     defaultConfig {
         applicationId = "dev.taskai"
         minSdk = 28
-        targetSdk = 35
-        versionCode = 23
-        versionName = "0.10.10"
+        targetSdk = 36
+        versionCode = 24
+        versionName = "0.10.11"
         ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_STL=c++_shared"
+                arguments += "-DCMAKE_BUILD_TYPE=Release"
+                arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+            }
+        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    externalNativeBuild {
+        cmake {
+            path("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
     signingConfigs {
         if (System.getenv("TASKAI_KEYSTORE") != null) create("distribution") {
@@ -36,13 +50,18 @@ android {
 
     buildFeatures { compose = true }
     androidResources { noCompress += listOf("onnx", "bin", "tsv") }
+    packaging {
+        jniLibs {
+            excludes += listOf("lib/x86/**", "lib/x86_64/**", "lib/armeabi-v7a/**")
+        }
+    }
     testOptions { unitTests.isIncludeAndroidResources = true }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(files("libs/whisper-android-1.0.0.aar"))
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
     implementation(project(":domain"))
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.material3:material3")

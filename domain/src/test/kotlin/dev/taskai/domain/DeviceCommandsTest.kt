@@ -45,5 +45,8 @@ class DeviceCommandsTest {
     @Test fun keepsAppAndTaskCommandsOffline() {
         assertEquals(Plan("App", "Chat GPT"), plan("Chat GPT kholo"))
         assertEquals(Plan("Task", "finish assignment"), plan("add task finish assignment"))
+        assertEquals("medicine", plan("set reminder for medicine at 2 pm").title)
+        assertEquals(SpokenReminder.kind, plan("set reminder for medicine at 2 pm").kind)
+        assertEquals("medicine", plan("set reminder for medicine in 15 minutes").title)
     }
 }

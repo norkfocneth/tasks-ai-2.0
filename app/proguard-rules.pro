@@ -1,2 +1,5 @@
--keep class ai.onnxruntime.** { *; }
--dontwarn ai.onnxruntime.**
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**
+-keep class dev.ffmpegkit.whisper.** { *; }
+-dontwarn dev.ffmpegkit.whisper.**
+-keep class dev.taskai.LlamaBridge** { *; }

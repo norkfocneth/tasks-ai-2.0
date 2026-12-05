@@ -21,6 +21,8 @@ internal object IslandAppearance {
     const val SPEAK_REPLY = "speak_island_reply"
     const val CLOUD_INPUT = "gemini_transcription"
     const val OFFSET_KEY = "vertical_offset"
+    const val LIVE_LOOP = "island_live_loop"
+    const val BARGE_IN = "island_barge_in"
 
     fun prefs(context: Context) = context.getSharedPreferences("island_appearance", Context.MODE_PRIVATE)
 

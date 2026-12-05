@@ -1,13 +1,6 @@
 package dev.taskai
 
 import android.animation.ValueAnimator
-import android.annotation.SuppressLint
-import android.graphics.Color as AndroidColor
-import android.view.View
-import android.view.ViewGroup
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -21,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -34,9 +26,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -44,222 +35,206 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private val EaseOutExpo = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
+internal val EaseOutExpo = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
 
 /**
- * Gemini-style React WebGL2 Aurora rendered in a hardened offline transparent WebView
- * behind Home controls, with an instant native gradient/canvas Aurora layer underneath
- * for zero cold-start flicker and WebGL2-less fallback.
+ * Native GPU Compose Moving Aurora mesh background rendered behind every Task AI screen
+ * with zero WebView overhead. Multi-layered OKLCH-inspired radial blooms and dual drifting
+ * Bezier aurora ribbons animate smoothly while resumed and soften gracefully when [quiet] = true.
  */
 @Composable
-fun AuroraHomeBackground() {
+fun AuroraHomeBackground(quiet: Boolean = false) {
     val night = Night.current
-    val motionEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
-    val baseColor = if (night) Color(0xFF090B12) else Color(0xFFF6F9FC)
-
-    val phaseState: State<Float> = if (motionEnabled) {
-        rememberInfiniteTransition(label = "Aurora fallback phase").animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 32_000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "Aurora fallback cycle",
-        )
-    } else {
-        remember { mutableFloatStateOf(0.85f) }
-    }
-
-    var webReady by remember { mutableStateOf(false) }
-    val webAlpha = remember { Animatable(0f) }
-    LaunchedEffect(webReady) {
-        if (webReady) {
-            webAlpha.animateTo(1f, tween(durationMillis = 280, easing = EaseOutExpo))
-        }
-    }
-
-    Box(Modifier.fillMaxSize().clipToBounds().background(baseColor)) {
-        // Native base + Gemini aurora fallback underneath while WebGL2 warms up or on devices without WebGL2
-        AuroraCanvasFallback(night = night, phaseState = phaseState, baseColor = baseColor)
-        ReactGeminiAuroraWebView(
-            night = night,
-            motionEnabled = motionEnabled,
-            alpha = webAlpha.value,
-            onReady = { webReady = true },
-        )
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun ReactGeminiAuroraWebView(
-    night: Boolean,
-    motionEnabled: Boolean,
-    alpha: Float,
-    onReady: () -> Unit,
-) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val webView = remember(context) {
-        runCatching {
-            WebView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                setBackgroundColor(AndroidColor.TRANSPARENT)
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                isClickable = false
-                isFocusable = false
-                isFocusableInTouchMode = false
-                setOnTouchListener { _, _ -> false }
-                overScrollMode = View.OVER_SCROLL_NEVER
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                settings.apply {
-                    javaScriptEnabled = true
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    domStorageEnabled = false
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                }
-            }
-        }.getOrNull()
-    } ?: return
-
-    var pageLoaded by remember(webView) { mutableStateOf(false) }
-    var isResumed by remember(webView) { mutableStateOf(true) }
-
-    DisposableEffect(webView) {
-        webView.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView?, url: String?) {
-                pageLoaded = true
-                onReady()
-            }
-        }
-        val nightFlag = if (night) 1 else 0
-        val stillFlag = if (motionEnabled) 0 else 1
-        webView.loadUrl("file:///android_asset/aurora/home.html?night=$nightFlag&still=$stillFlag")
-        onDispose {
-            runCatching {
-                webView.stopLoading()
-                webView.loadUrl("about:blank")
-                webView.removeAllViews()
-                webView.destroy()
-            }
-        }
+    val animatorsEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
-
-    DisposableEffect(lifecycleOwner, webView) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_PAUSE -> {
-                    isResumed = false
-                    runCatching { webView.onPause() }
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    isResumed = true
-                    runCatching { webView.onResume() }
-                }
-                else -> Unit
-            }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(pageLoaded, night, motionEnabled, isResumed) {
-        if (!pageLoaded) return@LaunchedEffect
-        val still = !motionEnabled || !isResumed
-        runCatching {
-            webView.evaluateJavascript(
-                "window.__setAuroraState&&window.__setAuroraState({night:$night,still:$still})",
-                null,
-            )
-        }
+    val shouldAnimate = animatorsEnabled && isResumed
+    val phaseState: State<Float> = if (shouldAnimate) {
+        rememberInfiniteTransition(label = "Moving Aurora").animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 26_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "Aurora phase",
+        )
+    } else {
+        remember { mutableFloatStateOf(0.85f) }
     }
 
-    AndroidView(
-        factory = { webView },
-        modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
-    )
+    val baseColor = if (night) Color(0xFF070A14) else Color(0xFFF3F8FE)
+
+    Box(Modifier.fillMaxSize().clipToBounds().background(baseColor)) {
+        AuroraCanvasMesh(
+            night = night,
+            quiet = quiet,
+            phaseState = phaseState,
+        )
+    }
 }
 
 @Composable
-private fun AuroraCanvasFallback(
+private fun AuroraCanvasMesh(
     night: Boolean,
+    quiet: Boolean,
     phaseState: State<Float>,
-    baseColor: Color,
 ) {
-    Canvas(Modifier.fillMaxSize().clipToBounds().background(baseColor)) {
+    Canvas(Modifier.fillMaxSize().clipToBounds()) {
         val w = size.width
         val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
         val t = phaseState.value
+        val strength = if (quiet) 0.62f else 1f
 
-        val bg = if (night) {
-            Brush.verticalGradient(listOf(Color(0xFF080A12), Color(0xFF0D111E), Color(0xFF090B12)))
+        val baseBrush = if (night) {
+            Brush.verticalGradient(
+                listOf(Color(0xFF060913), Color(0xFF0B1020), Color(0xFF080B14))
+            )
         } else {
-            Brush.verticalGradient(listOf(Color(0xFFFAFCFE), Color(0xFFEEF4FB), Color(0xFFF6F2F6)))
+            Brush.verticalGradient(
+                listOf(Color(0xFFF8FBFF), Color(0xFFEDF4FD), Color(0xFFF6F1FA))
+            )
         }
-        drawRect(bg)
+        drawRect(baseBrush)
 
-        val driftX = sin(t) * w * 0.08f
-        val driftY = cos(t * 2f) * h * 0.024f
+        val driftX1 = sin(t) * w * 0.10f
+        val driftY1 = cos(t * 2f) * h * 0.032f
+        val driftX2 = cos(t) * w * 0.09f
+        val driftY2 = sin(t * 2f) * h * 0.028f
+        val shimmer = 0.92f + 0.08f * sin(t)
+
+        // Bloom 1: Electric Blue
         drawRect(
             Brush.radialGradient(
                 colors = listOf(
-                    (if (night) Color(0xFF4285F4) else Color(0xFF60A5FA)).copy(alpha = if (night) 0.24f else 0.30f),
+                    (if (night) Color(0xFF38BDF8) else Color(0xFF4285F4))
+                        .copy(alpha = (if (night) 0.24f else 0.28f) * strength * shimmer),
                     Color.Transparent,
                 ),
-                center = Offset(w * 0.30f + driftX, h * 0.22f + driftY),
-                radius = w * 0.85f,
-            )
-        )
-        drawRect(
-            Brush.radialGradient(
-                colors = listOf(
-                    (if (night) Color(0xFF8B5CF6) else Color(0xFFA78BFA)).copy(alpha = if (night) 0.20f else 0.24f),
-                    Color.Transparent,
-                ),
-                center = Offset(w * 0.58f - driftX * 0.5f, h * 0.17f),
-                radius = w * 0.78f,
-            )
-        )
-        drawRect(
-            Brush.radialGradient(
-                colors = listOf(
-                    (if (night) Color(0xFFD96570) else Color(0xFFF48FB1)).copy(alpha = if (night) 0.18f else 0.26f),
-                    Color.Transparent,
-                ),
-                center = Offset(w * 0.82f - driftX * 0.7f, h * 0.30f - driftY),
-                radius = w * 0.75f,
+                center = Offset(w * 0.26f + driftX1, h * 0.19f + driftY1),
+                radius = maxOf(w, h) * 0.56f,
             )
         )
 
-        val crestY = h * 0.26f + sin(t) * h * 0.014f
-        val ribbon = Path().apply {
-            moveTo(0f, crestY + sin(t) * h * 0.015f)
+        // Bloom 2: Luminous Violet
+        drawRect(
+            Brush.radialGradient(
+                colors = listOf(
+                    (if (night) Color(0xFF8B5CF6) else Color(0xFF9F7AEA))
+                        .copy(alpha = (if (night) 0.22f else 0.24f) * strength),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.60f - driftX2 * 0.65f, h * 0.16f - driftY1 * 0.7f),
+                radius = maxOf(w, h) * 0.52f,
+            )
+        )
+
+        // Bloom 3: Aurora Rose
+        drawRect(
+            Brush.radialGradient(
+                colors = listOf(
+                    (if (night) Color(0xFFEC799A) else Color(0xFFF48FB1))
+                        .copy(alpha = (if (night) 0.18f else 0.24f) * strength),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.84f - driftX1 * 0.75f, h * 0.30f + driftY2),
+                radius = maxOf(w, h) * 0.48f,
+            )
+        )
+
+        // Bloom 4: Fresh Cyan / Teal undertone
+        drawRect(
+            Brush.radialGradient(
+                colors = listOf(
+                    (if (night) Color(0xFF2DD4BF) else Color(0xFF4FD1E8))
+                        .copy(alpha = (if (night) 0.16f else 0.22f) * strength * (1.88f - shimmer)),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.20f + driftX2 * 0.7f, h * 0.44f - driftY2),
+                radius = maxOf(w, h) * 0.46f,
+            )
+        )
+
+        // Primary drifting Bezier aurora ribbon (all harmonics are integers for a seamless loop)
+        val crestY1 = h * 0.25f + sin(t) * h * 0.018f
+        val ribbon1 = Path().apply {
+            moveTo(-w * 0.05f, crestY1 + sin(t) * h * 0.016f)
             cubicTo(
-                w * 0.30f, crestY - h * 0.045f + cos(t * 2f) * h * 0.012f,
-                w * 0.68f, crestY + h * 0.042f + sin(t) * h * 0.012f,
-                w, crestY - h * 0.018f,
+                w * 0.28f, crestY1 - h * 0.055f + cos(t * 2f) * h * 0.016f,
+                w * 0.66f, crestY1 + h * 0.048f + sin(t * 2f) * h * 0.016f,
+                w * 1.05f, crestY1 - h * 0.020f + cos(t) * h * 0.012f,
             )
-            lineTo(w, h * 0.56f)
-            lineTo(0f, h * 0.56f)
+            lineTo(w * 1.05f, h * 0.58f)
+            lineTo(-w * 0.05f, h * 0.58f)
             close()
         }
         drawPath(
-            path = ribbon,
+            path = ribbon1,
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    (if (night) Color(0xFF3CD3DC) else Color(0xFF67E8F9)).copy(alpha = if (night) 0.14f else 0.20f),
+                    (if (night) Color(0xFF4FD1E8) else Color(0xFF67E8F9))
+                        .copy(alpha = (if (night) 0.16f else 0.22f) * strength),
+                    (if (night) Color(0xFF8B5CF6) else Color(0xFFA78BFA))
+                        .copy(alpha = (if (night) 0.07f else 0.09f) * strength),
                     Color.Transparent,
                 ),
-                startY = crestY - h * 0.06f,
-                endY = h * 0.56f,
+                startY = crestY1 - h * 0.07f,
+                endY = h * 0.58f,
             ),
+        )
+
+        // Secondary delicate specular ribbon crest
+        val crestY2 = h * 0.34f + cos(t) * h * 0.016f
+        val crestStroke = Path().apply {
+            moveTo(-w * 0.05f, crestY2)
+            cubicTo(
+                w * 0.34f, crestY2 + h * 0.042f + sin(t * 2f) * h * 0.014f,
+                w * 0.72f, crestY2 - h * 0.048f + cos(t * 3f) * h * 0.014f,
+                w * 1.05f, crestY2 + h * 0.015f,
+            )
+        }
+        val ribbon2 = Path().apply {
+            addPath(crestStroke)
+            lineTo(w * 1.05f, h * 0.66f)
+            lineTo(-w * 0.05f, h * 0.66f)
+            close()
+        }
+        drawPath(
+            path = ribbon2,
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    (if (night) Color(0xFFEC799A) else Color(0xFFF48FB1))
+                        .copy(alpha = (if (night) 0.11f else 0.16f) * strength),
+                    Color.Transparent,
+                ),
+                startY = crestY2 - h * 0.05f,
+                endY = h * 0.66f,
+            ),
+        )
+        drawPath(
+            path = crestStroke,
+            brush = Brush.horizontalGradient(
+                listOf(
+                    Color.Transparent,
+                    (if (night) Color(0xFF7BE4EC) else Color.White)
+                        .copy(alpha = (if (night) 0.24f else 0.52f) * strength),
+                    (if (night) Color(0xFFF2AACB) else Color(0xFFE0F2FE))
+                        .copy(alpha = (if (night) 0.18f else 0.42f) * strength),
+                    Color.Transparent,
+                )
+            ),
+            style = Stroke(width = 1.5.dp.toPx()),
         )
     }
 }

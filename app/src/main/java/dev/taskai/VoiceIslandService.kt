@@ -1,25 +1,26 @@
 package dev.taskai
 
-import android.app.*
 import android.Manifest
+import android.app.*
+import android.content.*
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
-import java.util.concurrent.atomic.AtomicBoolean
-import android.content.*
 import android.graphics.PixelFormat
-import android.widget.LinearLayout
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.LinearLayout
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 
 internal object IslandTranscript {
     val pending = MutableStateFlow<String?>(null)
@@ -68,8 +69,13 @@ class VoiceIslandService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(0, "Turn off", stop)
         if (latestTranscript.isNotBlank() && !useMic) {
-            val chat = PendingIntent.getActivity(this, 3, Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+            val chat = PendingIntent.getActivity(
+                this,
+                3,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
             builder.addAction(0, "Review in Chat", chat)
         }
         val mic = if (useMic && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
@@ -124,11 +130,14 @@ class VoiceIslandService : Service() {
             launchResult.value = true
             return
         }
-        val cloud = appearance.getBoolean(IslandAppearance.CLOUD_INPUT, false)
-        if (!OfflineVoice.ready(this) && !cloud) {
-            updateState("Download a Whisper model or enable Gemini transcription in Island settings.", IslandBars.Mode.IDLE)
-            launchResult.value = false
-            return
+        val systemMicAvailable = SpeechRecognizer.isRecognitionAvailable(this)
+        val preferInstant = systemMicAvailable && appearance.getBoolean(OfflineVoice.PREF_INSTANT_MIC, true)
+        if (!preferInstant && !OfflineVoice.ready(this)) {
+            if (!systemMicAvailable) {
+                updateState("Download a Whisper model in Voice Studio to use Island voice.", IslandBars.Mode.IDLE)
+                launchResult.value = false
+                return
+            }
         }
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -142,98 +151,224 @@ class VoiceIslandService : Service() {
             updateState("Android blocked microphone access. Tap Island to retry.", IslandBars.Mode.IDLE)
             launchResult.value = false
             return
+        } catch (e: IllegalStateException) {
+            val msg = if (Build.VERSION.SDK_INT >= 31 && e is ForegroundServiceStartNotAllowedException) {
+                "Android blocked background microphone start. Tap Island to retry."
+            } else {
+                "Could not start microphone session. Tap Island to retry."
+            }
+            updateState(msg, IslandBars.Mode.IDLE)
+            launchResult.value = false
+            return
         }
         done.set(false)
         recording = true
         updateState("Listening. Tap again when done.", IslandBars.Mode.LISTENING, mic = true)
         launchResult.value = true
         session = scope.launch {
-            try {
-                val app = application as TaskApp
-                val transcript = OfflineVoice.captureAndTranscribe(app, done::get, cloud, { level ->
-                    bars?.sample(level)
-                }) {
-                    android.os.Handler(mainLooper).post {
-                        if (session?.isActive == true && recording) {
-                            recording = false
-                            updateState("Transcribing…", IslandBars.Mode.BUSY)
+            val app = application as TaskApp
+            var continueLoop: Boolean
+            do {
+                continueLoop = false
+                done.set(false)
+                recording = true
+                updateState("Listening. Tap again when done.", IslandBars.Mode.LISTENING, mic = true)
+                try {
+                    val hasSysMic = SpeechRecognizer.isRecognitionAvailable(app)
+                    val wantInstant = (hasSysMic && appearance.getBoolean(OfflineVoice.PREF_INSTANT_MIC, true)) || !OfflineVoice.ready(app)
+                    val transcript = if (wantInstant && hasSysMic) {
+                        try {
+                            OfflineVoice.captureWithSystemMic(app, done::get, null) { level ->
+                                bars?.sample(level)
+                            }.trim()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!OfflineVoice.ready(app)) throw e
+                            OfflineVoice.captureAndTranscribe(app, done::get, { level ->
+                                bars?.sample(level)
+                            }) {
+                                android.os.Handler(mainLooper).post {
+                                    if (session?.isActive == true && recording) {
+                                        recording = false
+                                        updateState("Transcribing…", IslandBars.Mode.BUSY)
+                                    }
+                                }
+                            }.trim()
+                        }
+                    } else {
+                        OfflineVoice.captureAndTranscribe(app, done::get, { level ->
+                            bars?.sample(level)
+                        }) {
+                            android.os.Handler(mainLooper).post {
+                                if (session?.isActive == true && recording) {
+                                    recording = false
+                                    updateState("Transcribing…", IslandBars.Mode.BUSY)
+                                }
+                            }
+                        }.trim()
+                    }
+                    ensureActive()
+                    check(transcript.isNotBlank()) { "No speech recognized. Tap to try again." }
+                    if (transcript.trim().trimEnd('.', '!', '।').lowercase() in
+                        setOf("stop", "bye", "good bye", "goodbye", "shut down", "shutdown", "stop listening", "band karo", "bas karo", "बंद करो")
+                    ) {
+                        latestTranscript = ""
+                        periodDraft = null
+                        updateState("Voice session closed.", IslandBars.Mode.IDLE)
+                        break
+                    }
+                    latestTranscript = transcript.take(1600)
+                    val commandText = periodDraft?.let {
+                        dev.taskai.domain.DeviceCommands.completePeriod(it, transcript)
+                    } ?: transcript
+                    val result = resolveDeviceCommand(app, commandText, java.time.ZonedDateTime.now())
+                    val command = (result as? dev.taskai.domain.DeviceCommands.Result.Ready)?.plan
+                    val clarification = result as? dev.taskai.domain.DeviceCommands.Result.Clarify
+                    periodDraft = clarification?.meridiemDraft
+                    val alarmConfirmation = autoAlarm(app, command)
+                    if (alarmConfirmation != null || clarification != null) {
+                        latestTranscript = ""
+                    } else if (command != null) {
+                        IslandTranscript.pending.value = commandText.take(1600)
+                    }
+                    var turnMood = "NEUTRAL"
+                    val reply = alarmConfirmation ?: clarification?.question ?: if (command != null) {
+                        if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। चैट में जाकर अनुरोध की पुष्टि करें।"
+                        else "I heard your request. Open Chat to review and confirm it."
+                    } else {
+                        val offlineBrain = runCatching {
+                            val entries = app.entries.first()
+                            val savedAddr = GuardianManager.savedUserName(app).orEmpty()
+                            app.brain.processChat(
+                                commandText,
+                                dev.taskai.domain.LocalStyle(address = savedAddr),
+                                entries,
+                                emptyList(),
+                                java.time.ZonedDateTime.now(),
+                            )
+                        }.getOrNull()
+                        turnMood = offlineBrain?.detectedMood ?: "NEUTRAL"
+                        val smartReply = offlineBrain?.reply?.takeIf { it.isNotBlank() }
+                        if (offlineBrain?.markDoneItem != null) {
+                            val item = offlineBrain.markDoneItem!!
+                            if (item.kind == dev.taskai.domain.SpokenReminder.kind) {
+                                Alerts.finishSpoken(app, item.id)
+                            } else {
+                                Alerts.finish(app, item.id)
+                            }
+                            latestTranscript = ""
+                            smartReply ?: "Marked done."
+                        } else if (offlineBrain?.autoCommit == true && offlineBrain.plan != null) {
+                            val p = offlineBrain.plan!!
+                            val commitResult = runCatching {
+                                if (p.kind == dev.taskai.domain.DeviceCommands.scheduledAlarm && p.due != null) {
+                                    Alerts.createDeviceAlarm(app, p.due!!)
+                                } else if (p.kind == dev.taskai.domain.SpokenReminder.kind && p.due != null) {
+                                    Alerts.createSpoken(app, p.title, p.due!!, p.recurrenceRule)
+                                } else if (p.kind in dev.taskai.domain.Deadlines.kinds && p.due != null) {
+                                    val next = dev.taskai.domain.Deadlines.next(p.due!!, System.currentTimeMillis())
+                                    val id = app.rows.insert(
+                                        RowData(
+                                            kind = p.kind,
+                                            body = app.vault.seal(p.title),
+                                            due = p.due,
+                                            nextAlert = next,
+                                            recurrenceRule = p.recurrenceRule,
+                                        )
+                                    )
+                                    if (next != null) Alerts.schedule(app, id, next)
+                                    runCatching { app.brain.recordItemCreated(id, p.kind, p.title, p.due) }
+                                } else {
+                                    val id = app.add(p.kind, p.title, p.due, p.recurrenceRule)
+                                    if (p.kind == "Reminder" && p.due != null) Alerts.schedule(app, id, p.due!!)
+                                    runCatching { app.brain.recordItemCreated(id, p.kind, p.title, p.due) }
+                                }
+                                offlineBrain.extraPlan?.let { ep ->
+                                    if (ep.due != null) {
+                                        val next = dev.taskai.domain.Deadlines.next(ep.due!!, System.currentTimeMillis())
+                                        val id = app.rows.insert(
+                                            RowData(
+                                                kind = ep.kind,
+                                                body = app.vault.seal(ep.title),
+                                                due = ep.due,
+                                                nextAlert = next,
+                                                recurrenceRule = ep.recurrenceRule,
+                                            )
+                                        )
+                                        if (next != null) Alerts.schedule(app, id, next)
+                                        runCatching { app.brain.recordItemCreated(id, ep.kind, ep.title, ep.due) }
+                                    }
+                                }
+                            }
+                            if (commitResult.isSuccess) {
+                                latestTranscript = ""
+                                smartReply ?: "Saved!"
+                            } else {
+                                IslandTranscript.pending.value = commandText.take(1600)
+                                latestTranscript = commandText.take(1600)
+                                val errMsg = commitResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                                    ?: "Check permissions and review in Chat."
+                                "Could not save automatically: $errMsg"
+                            }
+                        } else if (offlineBrain?.plan != null) {
+                            IslandTranscript.pending.value = commandText.take(1600)
+                            latestTranscript = commandText.take(1600)
+                            if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। चैट में जाकर पुष्टि करें।"
+                            else "I prepared your request. Open Chat to review and confirm it."
+                        } else if (smartReply != null) {
+                            latestTranscript = ""
+                            app.add("You", commandText.take(1600))
+                            app.add("Assistant", smartReply)
+                            smartReply.take(260)
+                        } else {
+                            IslandTranscript.pending.value = commandText.take(1600)
+                            if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। ट्रांसक्रिप्ट चैट में तैयार है।"
+                            else "I heard you. Your transcript is ready in Chat."
                         }
                     }
-                }.trim()
-                ensureActive()
-                check(transcript.isNotBlank()) { "No speech recognized. Tap to try again." }
-                if (transcript.trim().trimEnd('.', '!', '।').lowercase() in
-                    setOf("shut down", "shutdown", "stop listening", "band karo", "बंद करो")) {
-                    latestTranscript = ""
-                    periodDraft = null
-                    updateState("Voice session closed.", IslandBars.Mode.IDLE)
-                    return@launch
-                }
-                latestTranscript = transcript.take(1600)
-                val commandText = periodDraft?.let {
-                    dev.taskai.domain.DeviceCommands.completePeriod(it, transcript)
-                } ?: transcript
-                val result = resolveDeviceCommand(app, commandText, java.time.ZonedDateTime.now())
-                val command = (result as? dev.taskai.domain.DeviceCommands.Result.Ready)?.plan
-                val clarification = result as? dev.taskai.domain.DeviceCommands.Result.Clarify
-                periodDraft = clarification?.meridiemDraft
-                val alarmConfirmation = autoAlarm(app, command)
-                if (alarmConfirmation != null || clarification != null) {
-                    latestTranscript = ""
-                } else if (command != null) {
-                    IslandTranscript.pending.value = commandText.take(1600)
-                }
-                val reply = alarmConfirmation ?: clarification?.question ?: if (command != null) {
-                    if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। चैट में जाकर अनुरोध की पुष्टि करें।"
-                    else "I heard your request. Open Chat to review and confirm it."
-                } else if (appearance.getBoolean(IslandAppearance.ANSWER_CLOUD, false) && app.gemini.configured.first()) {
-                    IslandTranscript.pending.value = commandText.take(1600)
-                    app.gemini.answer(transcript, "Reply conversationally in the user's language using at most two short sentences suitable for speech. You cannot change apps or perform actions. Never claim you created an alarm, reminder or schedule. Ask the user to review their request in Chat for actions.", emptyList())
-                } else {
-                    val offlineBrain = runCatching {
-                        val entries = app.entries.first()
-                        app.brain.processChat(commandText, dev.taskai.domain.LocalStyle(), entries, emptyList(), java.time.ZonedDateTime.now())
-                    }.getOrNull()
-                    val smartReply = offlineBrain?.reply?.takeIf { it.isNotBlank() }
-                    if (offlineBrain?.plan != null) {
-                        IslandTranscript.pending.value = commandText.take(1600)
-                        latestTranscript = commandText.take(1600)
-                        if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। चैट में जाकर पुष्टि करें।"
-                        else "I prepared your request. Open Chat to review and confirm it."
-                    } else if (smartReply != null) {
-                        latestTranscript = ""
-                        app.add("You", commandText.take(1600))
-                        app.add("Assistant", smartReply)
-                        smartReply.take(260)
+                    speechInitialized = true
+                    val isLiveLoop = appearance.getBoolean(IslandAppearance.LIVE_LOOP, false)
+                    val enableBargeIn = isLiveLoop && appearance.getBoolean(IslandAppearance.BARGE_IN, false)
+                    var bargedIn = false
+                    val spoken = if (isLiveLoop) {
+                        coroutineScope {
+                            val bargeJob = if (enableBargeIn) {
+                                launch {
+                                    OfflineVoice.monitorSpeechBargeIn(app) {
+                                        bargedIn = true
+                                        speech.stop()
+                                    }
+                                }
+                            } else null
+                            try {
+                                speech.sayBlocking(reply, mood = turnMood) { lvl -> bars?.sample(lvl) }
+                            } finally {
+                                bargeJob?.cancel()
+                            }
+                        }
                     } else {
-                        IslandTranscript.pending.value = commandText.take(1600)
-                        if (transcript.any { it in 'ऀ'..'ॿ' }) "मैंने आपकी बात सुन ली। ट्रांसक्रिप्ट चैट में तैयार है।"
-                        else "I heard you. Your transcript is ready in Chat."
+                        speech.say(reply, mood = turnMood)
                     }
+                    val transcriptNote = latestTranscript.takeIf(String::isNotBlank)?.let { "\nTranscript: $it" }.orEmpty()
+                    updateState(
+                        reply + if (spoken) transcriptNote else "\nInstall a Hindi or English offline voice to hear replies.$transcriptNote",
+                        IslandBars.Mode.IDLE,
+                    )
+                    if (isLiveLoop && (bargedIn || (command == null && spoken))) {
+                        continueLoop = true
+                        delay(180)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    updateState(e.message ?: "Voice session failed. Tap to retry.", IslandBars.Mode.IDLE)
+                } catch (_: LinkageError) {
+                    updateState("Voice engine could not load on this phone. Try Phone TTS in Voice Studio.", IslandBars.Mode.IDLE)
+                } finally {
+                    recording = false
                 }
-                speechInitialized = true
-                val spoken = if (appearance.getBoolean(IslandAppearance.NEURAL_VOICE, false) && app.gemini.configured.first()) {
-                    try {
-                        speech.sayNeural(app.gemini.speech(reply))
-                        true
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        speech.say(reply)
-                    }
-                } else speech.say(reply)
-                val transcriptNote = latestTranscript.takeIf(String::isNotBlank)?.let { "\nTranscript: $it" }.orEmpty()
-                updateState(reply + if (spoken) transcriptNote else
-                    "\nInstall a Hindi or English offline voice to hear replies.$transcriptNote", IslandBars.Mode.IDLE)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                updateState(e.message ?: "Voice session failed. Tap to retry.", IslandBars.Mode.IDLE)
-            } catch (_: LinkageError) {
-                updateState("Whisper could not load on this phone. Try a different model or Gemini.", IslandBars.Mode.IDLE)
-            } finally {
-                recording = false
-            }
+            } while (continueLoop && scope.isActive)
         }
     }
 
@@ -258,11 +393,14 @@ class VoiceIslandService : Service() {
         } else {
             launchResult.value = null
             runCatching {
-                startActivity(Intent(this, IslandVoiceActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+                startActivity(
+                    Intent(this, IslandVoiceActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                )
             }.onFailure { updateState("Could not open microphone access. Try from Island settings.", IslandBars.Mode.IDLE) }
         }
     }
+
     private val positionListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == IslandAppearance.OFFSET_KEY || key == IslandAppearance.WIDTH_KEY) refreshPosition()
     }
@@ -281,10 +419,13 @@ class VoiceIslandService : Service() {
         val offset = appearance.getInt(IslandAppearance.OFFSET_KEY, 0).coerceIn(0, IslandAppearance.MAX_OFFSET)
         if (Build.VERSION.SDK_INT >= 30) {
             val insets = windows.currentWindowMetrics.windowInsets
-            val top = insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars() or
-                android.view.WindowInsets.Type.displayCutout()).top
-            params.y = (if (visualMode == IslandBars.Mode.IDLE)
-                maxOf(0, (top - dp(IslandAppearance.HEIGHT)) / 2) else top + dp(4)) + dp(offset)
+            val top = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout()
+            ).top
+            params.y = (
+                if (visualMode == IslandBars.Mode.IDLE) maxOf(0, (top - dp(IslandAppearance.HEIGHT)) / 2)
+                else top + dp(4)
+                ) + dp(offset)
         } else {
             params.y = dp(offset)
         }
@@ -301,6 +442,7 @@ class VoiceIslandService : Service() {
         super.onConfigurationChanged(newConfig)
         refreshPosition()
     }
+
     private var listeningScreenEvents = false
     private val windows by lazy { getSystemService(WindowManager::class.java) }
     private val screenEvents = object : BroadcastReceiver() {
@@ -323,7 +465,10 @@ class VoiceIslandService : Service() {
         if (intent?.action == START_VOICE) {
             startVoice()
         } else if (!active.value) {
-            foreground()
+            runCatching { foreground() }.onFailure {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         if (!listeningScreenEvents) {
             val filter = IntentFilter().apply {
@@ -331,8 +476,8 @@ class VoiceIslandService : Service() {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
-            androidx.core.content.ContextCompat.registerReceiver(
-                this, screenEvents, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            ContextCompat.registerReceiver(
+                this, screenEvents, filter, ContextCompat.RECEIVER_NOT_EXPORTED
             )
             appearance.registerOnSharedPreferenceChangeListener(positionListener)
             listeningScreenEvents = true
@@ -387,11 +532,14 @@ class VoiceIslandService : Service() {
                 if (!getSystemService(KeyguardManager::class.java).isKeyguardLocked) tap()
             }
         }
-        val params = WindowManager.LayoutParams(dp(IslandAppearance.WIDTH), dp(IslandAppearance.HEIGHT),
+        val params = WindowManager.LayoutParams(
+            dp(IslandAppearance.WIDTH),
+            dp(IslandAppearance.HEIGHT),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT).apply {
+            PixelFormat.TRANSLUCENT,
+        ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             if (Build.VERSION.SDK_INT >= 30) {
                 setFitInsetsTypes(0)

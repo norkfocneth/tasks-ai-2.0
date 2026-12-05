@@ -10,4 +10,7 @@ aurora/node_modules/
 
 /tools/command_training/artifacts/
 /tools/command_training/.venv/
+/tools/native/
 /domain/bin/
+app/.cxx/
+**/__pycache__/

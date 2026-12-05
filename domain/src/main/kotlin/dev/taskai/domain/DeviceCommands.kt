@@ -31,6 +31,8 @@ object DeviceCommands {
         """^(?:(?:please )?(?:do not|don't|dont|never)\b|mat\b|मत(?: |$))|(?:kholo|khol do|laga do) mat$"""
     )
     private val reminderEnding = Regex(""" (?:yaad dila dena|yaad dilana|yaad dila do)$""")
+    private val reminderLead = Regex("""^(?:please\s+)?(?:remind\s+me(?:\s|$)|remind\s+(?:for|to|about)\s+|(?:set|add|create)\s+(?:an?\s+)?(?:spoken\s+|voice\s+)?reminder\b|reminder\s+(?:for|to|about|at|\d)\b)""")
+    private val hinglishReminderCue = Regex("""\breminder\b.*\b(?:laga|lagao|rakh|set)\b""")
 
     fun resolve(raw: String, now: ZonedDateTime): Result {
         val text = HinglishNormalizer.normalizeTimeIdioms(raw).trim().trimEnd('.', '!', '।').trim()
@@ -48,8 +50,9 @@ object DeviceCommands {
             .replace("याद दिलाना", "yaad dilana").replace("याद दिला दो", "yaad dila do")
             .replace("मुझे ", "").replace("आज ", "aaj ").replace("कल ", "kal ")
             .replace("सुबह ", "subah ").replace("शाम ", "shaam ").replace(" बजे", " baje")
-        if (lower.startsWith("remind me ") || lower == "remind me" ||
-            reminderEnding.containsMatchIn(hindi.lowercase(Locale.ROOT))
+        if (reminderLead.containsMatchIn(lower) ||
+            reminderEnding.containsMatchIn(hindi.lowercase(Locale.ROOT)) ||
+            hinglishReminderCue.containsMatchIn(lower)
         ) {
             val reminder = SpokenReminder.resolve(hindi, now)
             reminder.plan?.let { return Result.Ready(it) }
@@ -59,9 +62,8 @@ object DeviceCommands {
             return when (reminder.problem) {
                 SpokenReminder.Problem.PAST_TIME -> Result.Clarify("That time has passed. What future time should I use?")
                 SpokenReminder.Problem.AMBIGUOUS_TIME -> Result.Clarify("AM or PM?", text)
-                SpokenReminder.Problem.MISSING_SUBJECT -> Result.Clarify("What should I remind you about?")
                 SpokenReminder.Problem.INVALID_TIME -> Result.Clarify("Please correct the time in your reminder.")
-                else -> Result.Clarify("When should I remind you? Try “Remind me today at 5:17 PM for workout.”")
+                else -> Result.Unhandled
             }
         }
         VoiceAlarm.parse(text, now)?.let {
