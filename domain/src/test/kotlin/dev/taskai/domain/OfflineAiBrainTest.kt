@@ -515,4 +515,122 @@ class OfflineAiBrainTest {
         rag.retrieveDialogue("DBMS notes", "NEUTRAL")
         assertEquals(callsAfterFirst, embedCalls)
     }
+
+    @Test
+    fun spokenTypoHinglishExamAndReminderPhrasesAutoCommitCleanlyWithoutRagOrStaleHijack() {
+        val brain = buildRealBrain()
+        val style = LocalStyle()
+        val dayNow = ZonedDateTime.parse("2026-12-02T16:18:00+05:30[Asia/Kolkata]")
+        val staleItems = listOf(
+            OfflineBrain.LiveItem(1L, "Memory", "Focus complete: old focus sprint", dayNow.minusDays(2).toInstant().toEpochMilli(), false),
+            OfflineBrain.LiveItem(2L, "Task", "Focus complete: OS study block", dayNow.minusDays(1).toInstant().toEpochMilli(), true),
+        )
+
+        // 1. Typo/spoken Hinglish exam phrase with pre-"ki" forget-prevention + second "kal"
+        val os1 = brain.processChat(
+            "kal me karna bhul naa rha 10 baje ki kal Mera paper os exam hai",
+            style,
+            staleItems,
+            now = dayNow,
+        )
+        assertTrue("Expected autoCommit for OS exam phrase: $os1", os1.autoCommit)
+        assertEquals(DeviceCommands.scheduledAlarm, os1.plan?.kind)
+        assertEquals("OS Exam", os1.plan?.title)
+        assertEquals("Exam", os1.extraPlan?.kind)
+        assertEquals("OS Exam", os1.extraPlan?.title)
+        val os1Due = java.time.Instant.ofEpochMilli(requireNotNull(os1.plan?.due)).atZone(dayNow.zone)
+        assertEquals(dayNow.toLocalDate().plusDays(1), os1Due.toLocalDate())
+        assertEquals(10, os1Due.hour)
+        assertEquals(0, os1Due.minute)
+        assertFalse(os1.reply.orEmpty().contains("Focus complete", ignoreCase = true))
+
+        // 2. "kal subah 10 baje bhul na jau ki OS paper hai"
+        val os2 = brain.processChat("kal subah 10 baje bhul na jau ki OS paper hai", style, staleItems, now = dayNow)
+        assertTrue(os2.autoCommit)
+        assertEquals("OS Exam", os2.plan?.title)
+        assertEquals("Exam", os2.extraPlan?.kind)
+        val os2Due = java.time.Instant.ofEpochMilli(requireNotNull(os2.plan?.due)).atZone(dayNow.zone)
+        assertEquals(dayNow.toLocalDate().plusDays(1), os2Due.toLocalDate())
+        assertEquals(10, os2Due.hour)
+
+        // 3. Explicit earlier reminder time before "remind karna kal mera DBMS exam hai" -> today 23:00 Spoken reminder
+        val dbmsRem = brain.processChat("aaj raat 11 baje remind karna kal mera DBMS exam hai", style, staleItems, now = dayNow)
+        assertTrue(dbmsRem.autoCommit)
+        assertEquals(SpokenReminder.kind, dbmsRem.plan?.kind)
+        assertEquals("DBMS Exam", dbmsRem.plan?.title)
+        val dbmsDue = java.time.Instant.ofEpochMilli(requireNotNull(dbmsRem.plan?.due)).atZone(dayNow.zone)
+        assertEquals(dayNow.toLocalDate(), dbmsDue.toLocalDate())
+        assertEquals(23, dbmsDue.hour)
+        assertEquals(0, dbmsDue.minute)
+
+        // 4. Assignment with forget-prevention phrase
+        val assign = brain.processChat("kal 9 baje assignment submit karna bhool na jaaun", style, staleItems, now = dayNow)
+        assertTrue(assign.autoCommit)
+        assertEquals(DeviceCommands.scheduledAlarm, assign.plan?.kind)
+        assertEquals("Assignment", assign.extraPlan?.kind)
+        assertTrue("Expected Assignment in '${assign.plan?.title}'", assign.plan?.title.orEmpty().contains("Assignment", ignoreCase = true))
+        assertFalse(assign.plan?.title.orEmpty().contains("bhool", ignoreCase = true))
+        val assignDue = java.time.Instant.ofEpochMilli(requireNotNull(assign.plan?.due)).atZone(dayNow.zone)
+        assertEquals(dayNow.toLocalDate().plusDays(1), assignDue.toLocalDate())
+        assertEquals(9, assignDue.hour)
+        assertEquals(0, assignDue.minute)
+
+        // 5. Non-deadline forget-prevention reminder with separated "kal" and "10 baje"
+        val doc = brain.processChat("kal me bhul na jau 10 baje doctor appointment hai", style, staleItems, now = dayNow)
+        assertTrue(doc.autoCommit)
+        assertEquals(SpokenReminder.kind, doc.plan?.kind)
+        assertTrue("Expected Doctor appointment in '${doc.plan?.title}'", doc.plan?.title.orEmpty().equals("Doctor appointment", ignoreCase = true))
+        val docDue = java.time.Instant.ofEpochMilli(requireNotNull(doc.plan?.due)).atZone(dayNow.zone)
+        assertEquals(dayNow.toLocalDate().plusDays(1), docDue.toLocalDate())
+        assertEquals(10, docDue.hour)
+        assertEquals(0, docDue.minute)
+
+        // 6. Speech typos (bje, exm, papr)
+        val typoExm = brain.processChat("kal 10 bje OS exm hai", style, staleItems, now = dayNow)
+        assertTrue(typoExm.autoCommit)
+        assertEquals("OS Exam", typoExm.plan?.title)
+
+        // 7. Stale activeSlotDraft and stale lastQuestion must not hijack a fresh Hinglish exam phrase
+        brain.processChat("kal mera exam hai", style, staleItems, now = dayNow) // opens SUBJECT slot draft
+        brain.dialogue.setLastQuestion("ASK_TOP_TASK")
+        val freshAfterStale = brain.processChat(
+            "kal me karna bhul naa rha 10 baje ki kal Mera paper os exam hai",
+            style,
+            staleItems,
+            now = dayNow,
+        )
+        assertTrue(freshAfterStale.autoCommit)
+        assertEquals("OS Exam", freshAfterStale.plan?.title)
+
+        // 8. "Focus complete" memories/tasks are excluded from memory recall & RAG
+        val recall = brain.processChat("What did I tell you about focus sprint?", style, staleItems, now = dayNow)
+        assertFalse(recall.reply.orEmpty().contains("Focus complete", ignoreCase = true))
+        val genericRecall = brain.processChat("show my memories", style, staleItems, now = dayNow)
+        assertFalse(genericRecall.reply.orEmpty().contains("Focus complete", ignoreCase = true))
+    }
+
+    @Test
+    fun hinglishTtsNormalizerSanitizesMarkdownAbbreviationsAndChunksCalmly() {
+        val raw = "### [Exam] Plan • **OS Exam** | 10:30 AM — Room 204 → approx 45 mins, 1 hr 20 min total; revise 73.2% notes! [Guide](https://example.com)"
+        val clean = HinglishTtsNormalizer.sanitizeForSpeech(raw)
+        assertFalse(clean.contains("#"))
+        assertFalse(clean.contains("**"))
+        assertFalse(clean.contains("|"))
+        assertFalse(clean.contains("→"))
+        assertFalse(clean.contains("—"))
+        assertFalse(clean.contains("https://"))
+        assertFalse(clean.contains(".."))
+        assertTrue(clean.contains("Exam:"))
+        assertTrue(clean.contains("10:30 AM"))
+        assertTrue(clean.contains("73.2%"))
+        assertTrue(clean.contains("approximately 45 minutes"))
+        assertTrue(clean.contains("1 hour 20 minutes"))
+        assertTrue(clean.contains("Guide"))
+        assertFalse(HinglishTtsNormalizer.hasDevanagari(clean))
+
+        val longReply = "First calm sentence about your schedule today. Then a much longer second clause with several details, including morning revision notes, afternoon practice problems, and evening rest time so everything stays balanced."
+        val chunks = HinglishTtsNormalizer.splitSpeechChunks(longReply)
+        assertTrue("Expected >= 3 chunks, got ${chunks.size}: $chunks", chunks.size >= 3)
+        assertTrue("Expected all chunks <= 135 chars, got ${chunks.map { it.length }}", chunks.all { it.length <= 135 })
+    }
 }

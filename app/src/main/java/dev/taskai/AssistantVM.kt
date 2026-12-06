@@ -1,6 +1,8 @@
 package dev.taskai
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
 import android.net.Uri
 import androidx.datastore.preferences.core.*
 import androidx.lifecycle.*
@@ -169,11 +171,71 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
     }
 
     private val orbKey = stringPreferencesKey("orb_style")
-    val orbStyle = app.prefs.data.map { prefs -> OrbStyle.entries.firstOrNull { it.name == prefs[orbKey] } ?: OrbStyle.Working }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, OrbStyle.Working)
+    val orbStyle = app.prefs.data.map { prefs -> OrbStyle.entries.firstOrNull { it.name == prefs[orbKey] } ?: OrbStyle.Listening }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, OrbStyle.Listening)
 
     fun selectOrb(style: OrbStyle) {
         viewModelScope.launch { app.prefs.edit { it[orbKey] = style.name } }
+    }
+
+    fun selectOrbByName(styleName: String) {
+        val style = OrbStyle.entries.firstOrNull { it.name.equals(styleName.trim(), ignoreCase = true) } ?: return
+        selectOrb(style)
+    }
+
+    val selectedPhotos = MutableStateFlow<List<Uri>>(emptyList())
+
+    fun addSelectedPhotos(uris: List<Uri>) {
+        val current = selectedPhotos.value
+        val fresh = uris.distinct().filterNot { it in current }
+        val room = (5 - current.size).coerceAtLeast(0)
+        val added = fresh.take(room)
+        added.forEach { uri ->
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        if (added.isNotEmpty()) {
+            selectedPhotos.value = current + added
+        }
+        if (fresh.size > room) {
+            notice.value = "You can analyze up to five images at once."
+        }
+    }
+
+    fun removeSelectedPhoto(uriString: String) {
+        selectedPhotos.value = selectedPhotos.value.filterNot { it.toString() == uriString }
+    }
+
+    fun clearSelectedPhotos() {
+        selectedPhotos.value = emptyList()
+    }
+
+    fun addQuickEntry(
+        kind: String,
+        title: String,
+        dueMillis: Long? = null,
+        recurrenceRule: String? = null,
+    ) {
+        if (busy.value) {
+            notice.value = "Please wait for the current operation"
+            return
+        }
+        val normalizedKind = when (kind.trim()) {
+            "Add Task", "Task", "" -> "Task"
+            "Reminder" -> "Reminder"
+            SpokenReminder.kind -> SpokenReminder.kind
+            "Memory" -> "Memory"
+            else -> kind.trim()
+        }
+        val cleanTitle = title.trim().take(250)
+        if (cleanTitle.isBlank()) {
+            notice.value = "Enter a title first."
+            return
+        }
+        val validDue = dueMillis?.takeIf { it > 0L }
+        val cleanRule = recurrenceRule?.trim()?.takeIf { it.isNotEmpty() }
+        store(Plan(normalizedKind, cleanTitle, validDue, recurrenceRule = cleanRule))
     }
 
     private val nightKey = booleanPreferencesKey("night_mode_v2")
@@ -258,15 +320,23 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
         notice.value = "Saved · " + p.title
     }
 
-    fun rescheduleSpoken(id: Long, due: Long) = work {
-        Alerts.rescheduleSpoken(app, id, due)
-        notice.value = "Voice reminder moved to " + timestamp(due)
+    fun rescheduleSpoken(id: Long, due: Long) = viewModelScope.launch {
+        runCatching {
+            Alerts.rescheduleSpoken(app, id, due)
+            notice.value = "Voice reminder moved to " + timestamp(due)
+        }.onFailure { e ->
+            notice.value = e.localizedMessage?.take(180) ?: "Could not move reminder."
+        }
     }
 
-    fun snoozeSpoken(id: Long) = work {
-        val next = Alerts.snoozeSpoken(app, id)
-        if (next != null) {
-            notice.value = "Snoozed 5 min · " + timestamp(next)
+    fun snoozeSpoken(id: Long) = viewModelScope.launch {
+        runCatching {
+            val next = Alerts.snoozeSpoken(app, id)
+            if (next != null) {
+                notice.value = "Snoozed 5 min · " + timestamp(next)
+            }
+        }.onFailure { e ->
+            notice.value = e.localizedMessage?.take(180) ?: "Could not snooze reminder."
         }
     }
 
@@ -476,6 +546,9 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
 
     fun bargeIn() {
         LocalLlmEngine.abortGeneration()
+        viewModelScope.launch {
+            runCatching { app.brain.recordVoiceInterrupt() }
+        }
     }
 
     fun send(raw: String, photos: List<Uri> = emptyList(), speakReply: Boolean = false): Boolean {
@@ -618,7 +691,7 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
     private var cachedInstalledApps: List<Pair<String, android.content.ComponentName>> = emptyList()
     private var appsCachedAt: Long = 0L
 
-    private suspend fun installedAppsCached(): List<Pair<String, android.content.ComponentName>> {
+    private suspend fun installedAppsCached(): List<Pair<String, ComponentName>> {
         val nowMs = System.currentTimeMillis()
         if (cachedInstalledApps.isEmpty() || nowMs - appsCachedAt > 60_000L) {
             cachedInstalledApps = launcherApps(app)
@@ -626,6 +699,14 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
         }
         return cachedInstalledApps
     }
+
+    suspend fun getInstalledApps(): List<Pair<String, ComponentName>> = installedAppsCached()
+
+    suspend fun getInstalledAppsJson(): String =
+        WebUiStateMapper.buildAppsJson(installedAppsCached()).toString()
+
+    suspend fun prepareThumbnailDataUrl(uri: Uri): String? =
+        WebUiStateMapper.prepareThumbnailDataUrl(app, uri)
 
     private sealed interface TurnOutput {
         data class Immediate(val text: String, val mood: String = "NEUTRAL") : TurnOutput

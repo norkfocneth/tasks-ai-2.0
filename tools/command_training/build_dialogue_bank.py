@@ -542,6 +542,122 @@ DIALOGUE_CARDS = [
             "That genuinely means a lot{name_suffix}! Always right here in your pocket whenever you need me.",
         ],
     },
+    {
+        "id": "dlg_lonely_low_support",
+        "mood": "TIRED_LOW",
+        "tags": ["akela", "lonely", "koi nahi", "alone", "nobody understands", "mann bhari"],
+        "queries": [
+            "aaj bahut akela lag raha hai", "feeling lonely today", "koi samajhta nahi yaar", "mann bhari lag raha hai",
+        ],
+        "variants_hi": [
+            "Sun{name_suffix}, jab aisa heavy feel ho toh chup mat raho — main bilkul yahin hoon tumhare saath. Batao kya chal raha hai dimaag mein, bina judge kiye sununga.",
+            "Ekdum akele nahi ho{name_suffix} — jab bhi low lage bas bol dena. Chaho toh halka music ya koi chhota walk break try karein?",
+        ],
+        "variants_en": [
+            "You're not on your own{name_suffix}—I'm right here to listen without any noise or judgment. What's weighing on you?",
+        ],
+    },
+    {
+        "id": "dlg_self_doubt_confidence",
+        "mood": "STRESSED_ANXIOUS",
+        "tags": ["confidence", "hoga nahi", "dar", "fail", "imposter", "doubt"],
+        "queries": [
+            "lagta hai mujhse nahi hoga", "confidence zero hai aaj", "i feel like failing", "khud pe doubt ho raha hai",
+        ],
+        "variants_hi": [
+            "Ruk{name_suffix} — tough days pe dimaag purani saari wins bhool jaata hai. Pichhla progress yaad karo; abhi sirf ek chhota doable step uthao, confidence action ke peeche aata hai.",
+        ],
+        "variants_en": [
+            "Tough days trick your brain into forgetting past wins{name_suffix}. Take one small concrete step right now—confidence follows action.",
+        ],
+    },
+    {
+        "id": "dlg_good_morning_kickoff",
+        "mood": "CASUAL_BANTER",
+        "tags": ["good morning", "subah", "suprabhat", "utha", "woke up", "morning"],
+        "queries": [
+            "good morning", "subah ho gayi", "abhi utha hoon", "just woke up", "morning jarvis",
+        ],
+        "variants_hi": [
+            "Good morning{name_suffix}! {progress_line}Paani peeo, 2 min stretch karo, aur batao aaj ka #1 mission kya rakhein?",
+            "Morning{name_suffix}! Fresh start hai — aaj sabse pehle kaunsa kaam khatam karein taaki din smooth nikle?",
+        ],
+        "variants_en": [
+            "Good morning{name_suffix}! {progress_line}Grab some water and tell me what top 1 win would make today feel solid.",
+        ],
+    },
+    {
+        "id": "dlg_good_night_winddown",
+        "mood": "TIRED_LOW",
+        "tags": ["good night", "so raha", "sleep", "neend", "kal milte"],
+        "queries": [
+            "good night", "sone ja raha hoon", "going to sleep", "kal milte hain", "bye good night",
+        ],
+        "variants_hi": [
+            "Good night{name_suffix}! Aaj ka hisaab yahi chhodo, kal subah fresh mind se uthenge. Phone side rakh kar aaram se so jao.",
+        ],
+        "variants_en": [
+            "Good night{name_suffix}! Rest well—tomorrow's reminders are safely queued on your phone.",
+        ],
+    },
+    {
+        "id": "dlg_break_suggestion",
+        "mood": "TIRED_LOW",
+        "tags": ["break", "chai", "coffee", "thak", "recharge", "walk"],
+        "queries": [
+            "break le lun kya", "chai pi ke aata hoon", "need a short walk", "bahut der ho gayi kaam karte",
+        ],
+        "variants_hi": [
+            "Bilkul{name_suffix}! 10 min paani ya chai break le kar aao — fresh return se speed double hoti hai. Wapas aate hi resume remind karun?",
+        ],
+        "variants_en": [
+            "Definitely take a 10-minute recharge{name_suffix}! Hydration plus movement resets focus way faster than pushing tired.",
+        ],
+        "offer": {"kind": "Spoken reminder", "title": "Resume after quick break", "minutes": 10, "prompt_hi": "10 min baad resume reminder lagaun?", "prompt_en": "Set a 10-min resume reminder?"},
+    },
+    {
+        "id": "dlg_weight_fitness_checkin",
+        "mood": "HAPPY_WIN",
+        "tags": ["weight", "wazan", "gym", "workout", "fitness", "calories"],
+        "queries": [
+            "fitness track karna hai", "gym routine kaise rakhu", "walk pe jana chahiye",
+        ],
+        "variants_hi": [
+            "Consistency hi king hai{name_suffix}! Roz apna weight ya workout log kar diya karo (jaise 'Aaj weight 73.5 hai'), main weekly trend compare karke remind karta rahunga.",
+        ],
+        "variants_en": [
+            "Consistency beats intensity{name_suffix}! Log your weight or workout anytime and I'll track the trend privately on your phone.",
+        ],
+    },
+    {
+        "id": "dlg_hydrate_health",
+        "mood": "CASUAL_BANTER",
+        "tags": ["water", "paani", "hydrate", "hydration", "thirsty"],
+        "queries": [
+            "paani kam piya aaj", "forgot to drink water", "hydration check",
+        ],
+        "variants_hi": [
+            "Abhi ek glass paani pee lo{name_suffix}! Chaho toh roz ka hydration reminder set kar doon?",
+        ],
+        "variants_en": [
+            "Grab a glass of water right now{name_suffix}! Want me to set a daily hydration nudge?",
+        ],
+        "offer": {"kind": "Spoken reminder", "title": "Drink water", "minutes": 45, "prompt_hi": "45 min mein paani reminder lagaun?", "prompt_en": "Set a 45-min water reminder?"},
+    },
+    {
+        "id": "dlg_positive_reinforce",
+        "mood": "HAPPY_WIN",
+        "tags": ["sahi bola", "ekdam sahi", "helpful", "perfect advice", "spot on"],
+        "queries": [
+            "sahi bola yaar", "ekdam sahi kaha", "spot on advice", "exactly what i needed", "bahut helpful tha",
+        ],
+        "variants_hi": [
+            "Shukriya{name_suffix}! Dheere-dheere main tumhari vibe aur better samajh raha hoon — chalo agla step nikaalte hain.",
+        ],
+        "variants_en": [
+            "Glad that clicked{name_suffix}! Learning what works best for you every turn.",
+        ],
+    },
 ]
 
 

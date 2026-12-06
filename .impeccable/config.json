@@ -1,0 +1,12 @@
+{
+  "detector": {
+    "designSystem": {
+      "enabled": true
+    },
+    "ignoreRules": [
+      "design-system-font-size",
+      "design-system-radius",
+      "design-system-color"
+    ]
+  }
+}

@@ -97,7 +97,6 @@ internal fun LiveVoiceSheet(
     LaunchedEffect(Unit) {
         // Pre-warm offline TTS + Whisper + OfflineBrain in parallel on launch.
         launch(Dispatchers.IO) {
-            VoicePackManager.clearLegacyVoicePacks(context.applicationContext)
             runCatching { (context.applicationContext as TaskApp).brain.warmUp() }
             if (whisperReady) OfflineVoice.warmUp(context.applicationContext)
         }
@@ -341,6 +340,7 @@ internal fun LiveVoiceSheet(
                         else -> "STT: Setup Whisper"
                     }
                     val llmReady = remember { LocalLlmEngine.isEnabled(context) }
+                    val activeLlmLabel = remember(llmReady) { LocalLlmEngine.activeLlmLabel(context) }
                     SuggestionChip(
                         onClick = {
                             if (systemMicAvailable && whisperReady) {
@@ -354,7 +354,9 @@ internal fun LiveVoiceSheet(
                     )
                     SuggestionChip(onClick = {}, label = { Text("Silero VAD", style = MaterialTheme.typography.labelSmall) })
                     SuggestionChip(onClick = {}, label = { Text("TTS: Local Voice", style = MaterialTheme.typography.labelSmall) })
-                    if (llmReady) SuggestionChip(onClick = {}, label = { Text("Qwen 0.5B", style = MaterialTheme.typography.labelSmall) })
+                    if (llmReady && activeLlmLabel.isNotBlank()) {
+                        SuggestionChip(onClick = {}, label = { Text(activeLlmLabel, style = MaterialTheme.typography.labelSmall) })
+                    }
                 }
 
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {

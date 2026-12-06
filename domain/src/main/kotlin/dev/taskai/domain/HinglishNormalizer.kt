@@ -15,6 +15,7 @@ object HinglishNormalizer {
         "padhna", "kaam", "yaad", "dila", "rakh", "rakhna", "nahi", "nahin", "mat", "band", "hatao",
         "batao", "dikhao", "kaise", "kaisa", "kaisi", "aadat", "aadatein", "neend", "thak", "paani",
         "ho", "gaya", "karna", "chahiye", "wala", "pe", "par", "mein", "se", "ke", "ko", "liye",
+        "bhul", "bhool", "jau", "jaaun", "jaau", "rha", "raha", "rahi", "bje",
     )
 
     private var synonyms: Map<String, List<String>> = defaultSynonyms()
@@ -88,6 +89,8 @@ object HinglishNormalizer {
             "$prev:45"
         }
         s = s.replace(Regex("""(?i)\b(?:dophar|dopahar|दोपहर)\b"""), "pm")
+        s = s.replace(Regex("""(?i)(?<=\d)\s*bje\b"""), " baje")
+        s = s.replace(Regex("""(?i)\bbje\b"""), "baje")
         return s
     }
 
@@ -157,6 +160,7 @@ object HinglishNormalizer {
         "krdo" to "kar do", "krna" to "karna", "kro" to "karo", "bje" to "baje",
         "subh" to "subah", "sham" to "shaam", "mjhe" to "mujhe", "btao" to "batao",
         "yt" to "youtube", "watsapp" to "whatsapp", "spotyfi" to "spotify", "plz" to "please",
+        "exm" to "exam", "papr" to "paper",
     )
 
     private fun defaultDevanagari(): Map<String, String> = mapOf(

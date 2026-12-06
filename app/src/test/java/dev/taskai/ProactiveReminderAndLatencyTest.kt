@@ -110,7 +110,10 @@ class ProactiveReminderAndLatencyTest {
             loadKnowledgeBase(assets.open("ai/rag_kb.json").bufferedReader().readText())
             loadDialogueBank(assets.open("ai/dialogue_bank.json").bufferedReader().readText())
         }
-        val brain = OfflineBrain(classifier = clf, rag = rag, moodClassifier = moodClf)
+        val bandit = ContextualBanditEngine().apply {
+            loadPriorJson(assets.open("ai/rl_prior.json").bufferedReader().readText())
+        }
+        val brain = OfflineBrain(classifier = clf, rag = rag, moodClassifier = moodClf, bandit = bandit)
         val warmMs = (System.nanoTime() - warmStartNs) / 1_000_000.0
 
         val now = ZonedDateTime.parse("2026-12-05T10:00:00+05:30[Asia/Kolkata]")
@@ -119,8 +122,10 @@ class ProactiveReminderAndLatencyTest {
             "Roz dopahar 2 baje medicine khani hai",
             "4:00 PM spiral binding",
             "My GATE exam is 1 month away at IIT Delhi",
+            "Aaj weight 73.5 hai",
             "DBMS normalization quick revise karao",
             "kaise ho yaar",
+            "Task AI kya seekha hai mere baare mein",
             "what do you remember about me",
             "le li thank you",
         )
@@ -132,6 +137,7 @@ class ProactiveReminderAndLatencyTest {
             val resp = brain.processChat(q, style, emptyList(), emptyList(), now)
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
             assertNotNull(resp.reply)
+            assertFalse("Response must never contain Jarvis branding: ${resp.reply}", resp.reply!!.contains("Jarvis", ignoreCase = true))
             elapsedMs
         }
         val avgMs = latenciesMs.average()

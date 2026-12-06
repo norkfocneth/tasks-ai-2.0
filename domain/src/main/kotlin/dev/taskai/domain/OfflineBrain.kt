@@ -16,6 +16,9 @@ class OfflineBrain(
     val behavior: BehaviorPatternEngine = BehaviorPatternEngine(),
     val moodClassifier: OfflineIntentClassifier? = null,
     val dialogue: DialogueState = DialogueState(),
+    val metrics: PersonalMetricGraph = PersonalMetricGraph(),
+    val habitPredictor: HabitSequencePredictor = HabitSequencePredictor(),
+    val bandit: ContextualBanditEngine = ContextualBanditEngine(),
 ) {
     data class LiveItem(
         val id: Long,
@@ -99,8 +102,17 @@ class OfflineBrain(
                 salience = fact.salience,
                 aliasPair = fact.aliasPair,
             )
+            metrics.observeMemoryNote(fact.note, nowMillis)
         }
         syncPersonalContext(memories, liveItems)
+
+        // 2b. Continual Contextual Bandit RL reward signal (delayed continuation or explicit feedback)
+        val explicitReward = bandit.classifyFeedbackReward(q)
+        if (explicitReward != null) {
+            bandit.recordReward(explicitReward, if (explicitReward > 0) "explicit_pos" else "explicit_neg")
+        } else {
+            bandit.settlePendingContinuationIfAny()
+        }
 
         val userName = cachedUserName ?: style.address.takeIf { it.isNotBlank() }
         val nameSuffix = userName?.let { ", $it" }.orEmpty()
@@ -111,6 +123,7 @@ class OfflineBrain(
         // 3. Check affirmative/negative response to a previous actionable offer ("haan laga do", "no thanks")
         when (val decision = dialogue.evaluateOfferReply(q)) {
             is DialogueState.OfferDecision.Accepted -> {
+                bandit.recordReward(1.0, "offer_accepted")
                 val offer = decision.offer
                 val due = nowMillis + offer.minutes * 60_000L
                 val msg = if (useHinglish) {
@@ -130,6 +143,7 @@ class OfflineBrain(
                 )
             }
             DialogueState.OfferDecision.Declined -> {
+                bandit.recordReward(-0.6, "offer_declined")
                 val msg = if (useHinglish) {
                     "Bilkul chill$nameSuffix, nahi laga raha. Jab mann ho tab bol dena!"
                 } else {
@@ -168,10 +182,27 @@ class OfflineBrain(
         val dateStr = now.toLocalDate().toString()
         dialogue.recordTurn("user", q, mlIntent, detectedMood, nowMillis)
         dialogue.recordDailyActivity(dateStr, detectedMood)
+        habitPredictor.observeTurn(mlIntent, dialogue.activeTopic, nowMillis, now.zone)
+
+        // 6a.3 Time-series metric logging ("Aaj weight 73.8 hai", "6.5 hours soya", "drank 2.5 L water")
+        if (dialogue.activeSlotDraft == null) {
+            metrics.observeAndExtractMetric(q, useHinglish, nameSuffix, nowMillis)?.let { logged ->
+                logged.followUpOffer?.let { dialogue.offerAction(it) }
+                bandit.recordReward(1.0, "metric_log")
+                dialogue.recordTurn("assistant", logged.reply, "ASK_HABITS", "HAPPY_WIN", nowMillis)
+                return BrainResponse(
+                    reply = logged.reply,
+                    extractedMemories = memories,
+                    handledIntent = "ASK_HABITS",
+                    detectedMood = "HAPPY_WIN",
+                )
+            }
+        }
 
         // 6a.4 Verbal spoken-reminder completion ("done", "thank you", "ho gaya", "le li", "band karo")
         if (dialogue.activeSlotDraft == null && isReminderCompletionPhrase(q)) {
             findCompletableSpokenReminder(q, liveItems, nowMillis)?.let { matched ->
+                bandit.recordReward(1.0, "spoken_completed")
                 val cleanTitle = matched.text.substringBefore('\n')
                 val msg = if (useHinglish) {
                     "Badhiya$nameSuffix! \"$cleanTitle\" done mark kar diya hai."
@@ -209,14 +240,20 @@ class OfflineBrain(
 
         // 6b. Answer directly to AI's previous follow-up question when user gives a focused short reply
         val prevQuestion = dialogue.consumeLastQuestion()
-        val allowFollowUp = prevQuestion.isNotEmpty() && memories.isEmpty() && !q.endsWith('?') && (
-            mlIntent == "NO_ACTION" || (
-                mlIntent !in setOf("CANCEL_ALARM", "OPEN_APP", "SEARCH_IN_APP", "SET_ALARM") &&
-                    !hasReminderCue(q) && !hasExplicitClock(timeNormalized) &&
-                    !isWeeklySummaryQuery(q) && !isPlanningQuery(q) && !isExplicitHabitQuery(q) && !isExplicitMemoryRecall(q) &&
-                    extractTaskTitle(q) == null
+        val nluCheck = normalizeEventTypos(timeNormalized)
+        val hasNewScheduleExpr = Deadlines.kind(nluCheck) != null &&
+            (hasExplicitClock(nluCheck) || extractDateIsoAndLabel(nluCheck, now).first != null)
+        val allowFollowUp = prevQuestion.isNotEmpty() && memories.isEmpty() && !q.endsWith('?') &&
+            !hasNewScheduleExpr &&
+            !hasReminderCue(nluCheck) &&
+            !hasForgetPreventionCue(nluCheck) &&
+            !hasExplicitClock(nluCheck) && (
+                mlIntent == "NO_ACTION" || (
+                    mlIntent !in setOf("CANCEL_ALARM", "OPEN_APP", "SEARCH_IN_APP", "SET_ALARM") &&
+                        !isWeeklySummaryQuery(q) && !isPlanningQuery(q) && !isExplicitHabitQuery(q) && !isExplicitMemoryRecall(q) &&
+                        extractTaskTitle(q) == null
+                    )
                 )
-            )
         if (allowFollowUp) {
             CompositionalReplyEngine.respondToFollowUpAnswer(q, prevQuestion, useHinglish, userName, dialogue)?.let { followUp ->
                 dialogue.recordTurn("assistant", followUp, "FOLLOW_UP", detectedMood, nowMillis)
@@ -256,13 +293,32 @@ class OfflineBrain(
             )
         }
 
-        // 8. Behavioral Habit & Pattern Introspection ("meri working style kaisi hai", "when am I productive")
+        // 8. Behavioral Habit, Metric Graph, Sequence Prediction & LinUCB RL Introspection
+        if (isMetricsOrInsightsQuery(q)) {
+            val metricsPart = metrics.buildMetricsAndVaultSummary(useHinglish, nowMillis)
+            val rlPart = bandit.preferredArmSummary(useHinglish)
+            val predPart = habitPredictor.predictNext(liveItems, metrics, useHinglish, now, nameSuffix)?.headline
+            val combined = listOfNotNull(metricsPart, predPart, "• RL Personalization: $rlPart").joinToString("\n\n")
+            dialogue.recordTurn("assistant", combined, "ASK_HABITS", detectedMood, nowMillis)
+            return BrainResponse(
+                reply = combined,
+                extractedMemories = memories,
+                handledIntent = "ASK_HABITS",
+                detectedMood = detectedMood,
+            )
+        }
         if ((mlIntent == "ASK_HABITS" && mlConf >= 0.45) || isExplicitHabitQuery(q)) {
             val report = behavior.buildHabitReport(useHinglish)
-            val adapted = adaptLength(report, style)
-            dialogue.recordTurn("assistant", adapted, "ASK_HABITS", detectedMood, nowMillis)
+            val extraInsights = buildList {
+                if (metrics.domainCount() > 0 || metrics.latestMetric("weight") != null || metrics.latestMetric("sleep") != null) {
+                    add(metrics.buildMetricsAndVaultSummary(useHinglish, nowMillis))
+                }
+                add(bandit.preferredArmSummary(useHinglish))
+            }.joinToString("\n\n")
+            val combined = adaptLength(if (extraInsights.isNotBlank()) "$report\n\n$extraInsights" else report, style)
+            dialogue.recordTurn("assistant", combined, "ASK_HABITS", detectedMood, nowMillis)
             return BrainResponse(
-                reply = adapted,
+                reply = combined,
                 extractedMemories = memories,
                 handledIntent = "ASK_HABITS",
                 detectedMood = detectedMood,
@@ -371,6 +427,7 @@ class OfflineBrain(
             progressLine = progressLine,
             doneToday = doneToday,
             now = now,
+            liveItems = liveItems,
         )
         dialogue.recordTurn("assistant", composed, mlIntent, detectedMood, nowMillis)
         return BrainResponse(
@@ -418,11 +475,17 @@ class OfflineBrain(
             }
         }
 
-        // 2. Urgent exam / deadline coming up in 1..14 hours -> calm focused encouragement
+        // 2. Urgent exam / deadline coming up in 1..14 hours -> calm focused encouragement + sequence predictor check
         val urgentUpcoming = liveItems.filter {
             !it.done && it.kind in Deadlines.kinds && it.due != null && (it.due - nowMs) in 3_600_000L..50_400_000L
         }.minByOrNull { it.due!! }
         if (urgentUpcoming != null) {
+            habitPredictor.predictNext(liveItems, metrics, hinglish, now, nameSuffix)?.let { pred ->
+                if (pred.suggestedTitle != null && pred.headline.contains(urgentUpcoming.text.substringBefore('\n'), ignoreCase = true)) {
+                    if (respectOncePerDay) dialogue.markProactiveShown(dateStr)
+                    return pred.headline
+                }
+            }
             val title = urgentUpcoming.text.substringBefore('\n')
             dialogue.observeTopic(title)
             if (respectOncePerDay) dialogue.markProactiveShown(dateStr)
@@ -464,7 +527,14 @@ class OfflineBrain(
             }
         }
 
-        // 5. Multi-day topic continuity check-in
+        // 5. Multi-day topic continuity OR sequence predictor check-in
+        habitPredictor.predictNext(liveItems, metrics, hinglish, now, nameSuffix)?.let { pred ->
+            if (respectOncePerDay) dialogue.markProactiveShown(dateStr)
+            if (pred.suggestedKind != null && pred.suggestedTitle != null && pred.suggestedMinutes != null) {
+                dialogue.offerAction(DialogueState.Offer(pred.suggestedKind, pred.suggestedTitle, pred.suggestedMinutes))
+            }
+            return pred.headline
+        }
         val prevDay = dialogue.previousDayEpisode(dateStr)
         if (prevDay != null) {
             if (respectOncePerDay) dialogue.markProactiveShown(dateStr)
@@ -486,7 +556,10 @@ class OfflineBrain(
         hinglish: Boolean,
         nowMillis: Long,
     ): String {
-        val memNotes = liveItems.filter { it.kind == "Memory" || it.kind == "Profile" }
+        val memNotes = liveItems.filter {
+            (it.kind == "Memory" || it.kind == "Profile") &&
+                !it.text.contains("Focus complete", ignoreCase = true)
+        }
         val genericRecall = HinglishNormalizer.normalize(query) in setOf(
             "what do you remember about me", "show my memories", "mere baare mein kya yaad hai",
             "show saved notes", "tell me everything you know about me", "tumhe mere baare mein kya kya yaad hai",
@@ -543,11 +616,12 @@ class OfflineBrain(
         }.joinToString("\n")
 
         val memoryNudge = buildScheduleMemoryCallback(ranked.take(limit).map { it.title }, hinglish)
+        val seqPred = habitPredictor.predictNext(liveItems, metrics, hinglish, now, nameSuffix)?.let { "\nNext: ${it.headline}" }.orEmpty()
         val peakText = formatHour12(peaks.firstOrNull() ?: 19)
         return if (hinglish) {
-            "Tumhare $chrono pattern ke hisaab se$nameSuffix (peak focus ~ $peakText) aaj ki top priorities:\n$bullets\n\nTip: Sabse pehle #1 niptao, phir 10 min break lena.$memoryNudge"
+            "Tumhare $chrono pattern ke hisaab se$nameSuffix (peak focus ~ $peakText) aaj ki top priorities:\n$bullets\n\nTip: Sabse pehle #1 niptao, phir 10 min break lena.$memoryNudge$seqPred"
         } else {
-            "Prioritized for your $chrono rhythm$nameSuffix (peak around $peakText):\n$bullets\n\nTip: Knock out #1 first while energy is high.$memoryNudge"
+            "Prioritized for your $chrono rhythm$nameSuffix (peak around $peakText):\n$bullets\n\nTip: Knock out #1 first while energy is high.$memoryNudge$seqPred"
         }
     }
 
@@ -566,10 +640,23 @@ class OfflineBrain(
         progressLine: String,
         doneToday: Int,
         now: ZonedDateTime,
+        liveItems: List<LiveItem> = emptyList(),
     ): Pair<String, Boolean> {
-        val asksStudyOrAdvice = query.contains('?') ||
-            Regex("""(?i)\b(?:how|why|what|explain|revise|revision|difference|tips|suggest|guide|advice|kaise|kya|kyu|kyon|samjhao|batao|bata|mann nahi|procrastin|demotivat|focus|cram|pomodoro|bcnf|acid|tcp|udp|dfs|bfs|dijkstra|leetcode|viva|dsa|dbms|os|cn|oops)\b""")
+        val chosenArm = bandit.selectArm(
+            now = now,
+            mood = detectedMood,
+            engagementSignal = (doneToday.coerceAtMost(4) * 0.15 + 0.35).coerceIn(0.2, 0.95),
+        )
+        val hasExplicitStudyHelpCue = query.contains('?') ||
+            Regex("""(?i)\b(?:how|why|what|explain|revise|revision|difference|tips|suggest|guide|advice|kaise|kya|kyu|kyon|samjhao|batao|bata|mann nahi|procrastin|demotivat|focus|cram|pomodoro|bcnf|acid|tcp|udp|dfs|bfs|dijkstra|leetcode|viva)\b""")
                 .containsMatchIn(query)
+        val looksLikeSchedulingDeclaration = hasForgetPreventionCue(query) ||
+            hasExplicitClock(HinglishNormalizer.preprocessTimeIdiomsSafe(query)) ||
+            (Regex("""(?i)\b(?:kal|aaj|parso|tomorrow|today)\b""").containsMatchIn(query) &&
+                Regex("""(?i)\b(?:hai|hoga|exam|exm|paper|papr|assignment|hackathon)\b""").containsMatchIn(query))
+        val asksStudyOrAdvice = hasExplicitStudyHelpCue ||
+            (!looksLikeSchedulingDeclaration &&
+                Regex("""(?i)\b(?:dsa|dbms|os|cn|oops)\b""").containsMatchIn(query))
         val bestKb = if (asksStudyOrAdvice) hits.firstOrNull { it.source == "kb" && it.score >= 0.28 } else null
         val bestDlg = dialogueMatch?.takeIf { it.second >= 0.50 }
         val relevantMem = hits.firstOrNull {
@@ -630,15 +717,24 @@ class OfflineBrain(
             composedOpen
         }
 
-        val withMemory = if (!pickDialogue && bestKb != null && relevantMem != null && !style.effectiveShort) {
+        val withMemory = if (!pickDialogue && bestKb != null && relevantMem != null && !style.effectiveShort && chosenArm != ContextualBanditEngine.Arm.BRIEF_COMPANION) {
             val prefix = if (hinglish) "\n\nTumhare saved context se: " else "\n\nRelated note from your memory: "
             core + prefix + relevantMem.text.take(140)
-        } else if (!pickDialogue && bestKb != null && justLearned.isNotEmpty() && !style.effectiveShort) {
+        } else if (!pickDialogue && bestKb != null && justLearned.isNotEmpty() && !style.effectiveShort && chosenArm != ContextualBanditEngine.Arm.BRIEF_COMPANION) {
             val prefix = if (hinglish) "\n\n(Yaad rakh liya: " else "\n\n(Remembered: "
             "$core$prefix${justLearned.first().note.take(100)})"
+        } else if (chosenArm == ContextualBanditEngine.Arm.ACTION_NUDGE && !pickDialogue && bestKb == null && dialogue.pendingOffer == null) {
+            val seq = habitPredictor.predictNext(liveItems, metrics, hinglish, now, nameSuffix)
+            if (seq?.suggestedKind != null && seq.suggestedTitle != null && seq.suggestedMinutes != null) {
+                dialogue.offerAction(DialogueState.Offer(seq.suggestedKind, seq.suggestedTitle, seq.suggestedMinutes))
+                "$core\n${seq.headline}"
+            } else core
         } else core
 
-        return adaptLength(mirrorUserCadence(withMemory, query), style) to openEnded
+        val effectiveStyle = if (chosenArm == ContextualBanditEngine.Arm.BRIEF_COMPANION && !pickDialogue && bestKb == null) {
+            style.copy(length = "short")
+        } else style
+        return adaptLength(mirrorUserCadence(withMemory, query), effectiveStyle) to openEnded
     }
 
     private fun adaptLength(text: String, style: LocalStyle): String {
@@ -659,6 +755,7 @@ class OfflineBrain(
 
     private fun syncPersonalContext(memories: List<MemoryExtractor.ExtractedFact>, liveItems: List<LiveItem>) {
         memories.forEach { fact ->
+            metrics.observeMemoryNote(fact.note, System.currentTimeMillis())
             when {
                 fact.slotKey == "identity.name" ->
                     cachedUserName = fact.note.removePrefix("Name:").trim().takeIf { it.isNotBlank() }
@@ -670,6 +767,7 @@ class OfflineBrain(
         }
         for (item in liveItems) {
             if (item.kind != "Profile" && item.kind != "Memory") continue
+            if (item.text.contains("Focus complete", ignoreCase = true)) continue
             val t = item.text.trim()
             if (cachedUserName == null) {
                 Regex("""(?i)\bName\s*:\s*([A-Za-z][A-Za-z .'-]{1,28})""").find(t)?.groupValues?.getOrNull(1)?.let {
@@ -771,7 +869,10 @@ class OfflineBrain(
 
     private fun buildLiveRagDocs(items: List<LiveItem>, zone: ZoneId): List<Triple<String, String, Long?>> {
         val fmt = DateTimeFormatter.ofPattern("d MMM h:mm a")
-        return items.filter { it.kind !in setOf("You", "Assistant", SpokenReminder.kind, AlertsKindAlias) }.takeLast(60).map { item ->
+        return items.filter {
+            it.kind !in setOf("You", "Assistant", SpokenReminder.kind, AlertsKindAlias) &&
+                !it.text.contains("Focus complete", ignoreCase = true)
+        }.takeLast(60).map { item ->
             val dueTxt = item.due?.let { " due " + Instant.ofEpochMilli(it).atZone(zone).format(fmt) }.orEmpty()
             val status = if (item.done) " [completed]" else ""
             Triple("${item.kind}:${item.id}", "${item.kind}: ${item.text}$dueTxt$status", item.due)
@@ -796,6 +897,10 @@ class OfflineBrain(
 
     private fun isExplicitHabitQuery(q: String): Boolean =
         Regex("""(?i)\b(?:working style|meri habits|my habits|aadatein|what patterns|learned about me|kab productive|most productive|snooze pattern|kaam karne ka tareeka|behavior pattern)\b""")
+            .containsMatchIn(q)
+
+    private fun isMetricsOrInsightsQuery(q: String): Boolean =
+        Regex("""(?i)\b(?:task\s*ai kya seekha|task\s*ai insights|kya seekha hai mere baare mein|my insights|jarvis kya seekha|jarvis insights|my metrics|show my metrics|weight history|weight trend|sleep trend|water trend|mere metrics)\b""")
             .containsMatchIn(q)
 
     private fun isWeeklySummaryQuery(q: String): Boolean =
@@ -826,22 +931,24 @@ class OfflineBrain(
             return null
         }
 
+        val nluText = normalizeEventTypos(timeNormalized)
+
         // First: handle complete natural Hinglish reminder/alarm sentences directly
         // e.g. "remind karna aaj raat me 11 baje ki kal Mera oops ka exam hai"
-        tryResolveNaturalHinglishReminderOrAlarm(trimmed, timeNormalized, useHinglish, nameSuffix, memories, detectedMood, now)?.let {
+        tryResolveNaturalHinglishReminderOrAlarm(trimmed, nluText, useHinglish, nameSuffix, memories, detectedMood, now)?.let {
             return it
         }
 
-        val deadlineKind = Deadlines.kind(trimmed)
+        val deadlineKind = Deadlines.kind(nluText)
         if (deadlineKind != null) {
             // Do not hijack structured multi-line datesheets or pipe-delimited schedules
-            val hasClock = hasExplicitClock(timeNormalized)
-            val hasNumericDate = Regex("""\b\d{1,2}[./-]\d{1,2}[./-]\d{4}\b|\b\d{4}-\d{1,2}-\d{1,2}\b""").containsMatchIn(trimmed)
-            if (hasClock && hasNumericDate && trimmed.contains('|')) return null
+            val hasClock = hasExplicitClock(nluText)
+            val hasNumericDate = Regex("""\b\d{1,2}[./-]\d{1,2}[./-]\d{4}\b|\b\d{4}-\d{1,2}-\d{1,2}\b""").containsMatchIn(nluText)
+            if (hasClock && hasNumericDate && nluText.contains('|')) return null
 
-            val (dateIso, dayLabel) = extractDateIsoAndLabel(trimmed, now)
-            val venue = extractEventVenue(trimmed)
-            val subject = extractCleanEventSubject(trimmed, deadlineKind)
+            val (dateIso, dayLabel) = extractDateIsoAndLabel(nluText, now)
+            val venue = extractEventVenue(nluText)
+            val subject = extractCleanEventSubject(nluText, deadlineKind)
             if (subject.isBlank()) {
                 val dayPhrase = dayLabel ?: if (useHinglish) "kal" else "soon"
                 val draft = DialogueState.SlotDraft(
@@ -865,7 +972,7 @@ class OfflineBrain(
                 )
             }
             if (hasClock && dateIso != null) {
-                val parsedClock = parseFlexibleTime(timeNormalized, now) ?: parseDeadlineBareBaje(timeNormalized)
+                val parsedClock = parseFlexibleTime(nluText, now) ?: parseDeadlineBareBaje(nluText)
                 if (parsedClock != null) {
                     val draft = DialogueState.SlotDraft(
                         intentKind = deadlineKind,
@@ -906,9 +1013,9 @@ class OfflineBrain(
         }
 
         // Vague Alarm request without clock ("alarm set karna hai", "kal alarm laga do")
-        val wantsAlarm = Regex("""(?i)\b(?:alarm|utha\s+d|wake\s+me)\b""").containsMatchIn(trimmed)
-        if (wantsAlarm && !hasExplicitClock(timeNormalized)) {
-            val (dateIso, dayLabel) = extractDateIsoAndLabel(trimmed, now)
+        val wantsAlarm = Regex("""(?i)\b(?:alarm|utha\s+d|wake\s+me)\b""").containsMatchIn(nluText)
+        if (wantsAlarm && !hasExplicitClock(nluText)) {
+            val (dateIso, dayLabel) = extractDateIsoAndLabel(nluText, now)
             val draft = DialogueState.SlotDraft(
                 intentKind = DeviceCommands.scheduledAlarm,
                 subject = "Task AI alarm",
@@ -932,15 +1039,15 @@ class OfflineBrain(
 
         // Guarded bare <time> <task> / <task> <time> errands and daily recurring reminders
         if (deadlineKind == null && !wantsAlarm) {
-            tryResolveBareOrDailyReminder(trimmed, useHinglish, nameSuffix, memories, detectedMood, now)?.let {
+            tryResolveBareOrDailyReminder(nluText, useHinglish, nameSuffix, memories, detectedMood, now)?.let {
                 return it
             }
         }
 
         // Vague Reminder request without explicit clock
-        if (hasReminderCue(trimmed) && !hasExplicitClock(timeNormalized)) {
-            val (dateIso, dayLabel) = extractDateIsoAndLabel(trimmed, now)
-            val cleanSubj = extractReminderSubject(trimmed).takeUnless {
+        if (hasReminderCue(nluText) && !hasExplicitClock(nluText)) {
+            val (dateIso, dayLabel) = extractDateIsoAndLabel(nluText, now)
+            val cleanSubj = extractReminderSubject(nluText).takeUnless {
                 it.lowercase(Locale.ROOT) in setOf("study", "ek", "kuch", "set", "karna", "krna", "kar", "karo", "do", "lagana", "rakhna", "hai", "reminder", "remind", "me", "mujhe")
             }
             val draft = DialogueState.SlotDraft(
@@ -979,27 +1086,64 @@ class OfflineBrain(
         detectedMood: String,
         now: ZonedDateTime,
     ): BrainResponse? {
-        val hasRemCue = hasReminderCue(raw) || Regex("""(?i)\bremind\s+(?:karna|krna|kar|karo|dila|de|dena)\b""").containsMatchIn(raw)
-        val hasAlarmCue = Regex("""(?i)\b(?:alarm|utha\s+d|wake\s+me)\b""").containsMatchIn(raw)
+        val hasExplicitRem = hasExplicitReminderCommandCue(timeNormalized)
+        val hasForgetCue = hasForgetPreventionCue(timeNormalized)
+        val hasRemCue = hasExplicitRem || hasForgetCue
+        val hasAlarmCue = Regex("""(?i)\b(?:alarm|utha\s+d|wake\s+me)\b""").containsMatchIn(timeNormalized)
         if (!hasRemCue && !hasAlarmCue) return null
 
         val match = findDateAndTimeMatch(timeNormalized, now) ?: return null
         val targetZdt = match.target
         if (!targetZdt.isAfter(now)) return null
 
-        val isDaily = dailyCue.containsMatchIn(raw)
-        val rawClean = if (isDaily) dailyCue.replace(raw, " ") else raw
+        val isDaily = dailyCue.containsMatchIn(timeNormalized)
         val normClean = if (isDaily) dailyCue.replace(timeNormalized, " ").replace(Regex("""\s+"""), " ").trim() else timeNormalized
 
         // Split payload cleanly after "ki" / "that" / matched time, or strip cue + time tokens
         val afterTime = normClean.substring(minOf(normClean.length, match.endCharIdx)).trim()
-        val afterKi = Regex("""(?i)^[,:-]?\s*(?:ki|that|about|for|to|ke liye|ka|ki|ke)\s+(.+)$""").find(afterTime)?.groupValues?.getOrNull(1)
-        val rawTitle = (afterKi ?: normClean.replace(match.matchedSubstring, " "))
-            .replace(Regex("""(?i)\b(?:please|mujhe|mere ko|remind\s+(?:me|karna|krna|kar\s+do|karo|de|dena)?|set\s+(?:a\s+|an?\s+)?reminder|reminder\s+(?:set\s+)?(?:karna|kar\s+do|laga\s+do|lagao)?|yaad\s+dila(?:na|\s+do|\s+dena)?|utha\s+de(?:na)?|alarm\s+(?:set\s+)?(?:kar\s+do|laga\s+do|karna)?)\b"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim(' ', ',', '-', ':', '.')
-            .replace(Regex("""(?i)^ki\s+"""), "")
+        val afterKi = Regex("""(?i)^[,:-]?\s*(?:ki|that|about|for|to|ke liye)\s+(.+)$""").find(afterTime)?.groupValues?.getOrNull(1)
+        val remainderAfterTime = afterKi ?: afterTime
+            .replace(Regex("""(?i)^[,:-]?\s*(?:remind\s+(?:me|karna|krna|kar\s+do|karo|de|dena)?|yaad\s+dila(?:na|\s+do|\s+dena)?)\b"""), "")
             .trim()
+
+        val deadlineKind = Deadlines.kind(normClean)
+        if (deadlineKind != null && !hasAlarmCue) {
+            val remainderDate = extractDateIsoAndLabel(remainderAfterTime, now).first
+            val matchDateStr = targetZdt.toLocalDate().toString()
+            val hasSeparateReminderSchedule = hasExplicitRem && remainderDate != null && remainderDate != matchDateStr
+            if (!hasSeparateReminderSchedule) {
+                // Same/shared clause deadline (e.g. "kal me karna bhul naa rha 10 baje ki kal Mera paper os exam hai")
+                // -> let the Deadlines.kind block create Voice alarm + Deadline tracker cleanly.
+                return null
+            }
+        }
+
+        val eventSeed = if (afterKi != null) {
+            afterKi
+        } else {
+            var base = normClean.replace(match.matchedSubstring, " ")
+            if (match.separatedDayPrefix != null) {
+                base = base.replaceFirst(Regex("""(?i)\b${Regex.escape(match.separatedDayPrefix)}\b"""), " ")
+            }
+            base
+        }
+
+        val eventDeadlineKind = Deadlines.kind(eventSeed)
+        val rawTitle = if (eventDeadlineKind != null && !hasAlarmCue) {
+            val cleanSubj = extractCleanEventSubject(eventSeed, eventDeadlineKind)
+            if (cleanSubj.isNotBlank()) {
+                if (cleanSubj.contains(eventDeadlineKind, ignoreCase = true)) cleanSubj else "$cleanSubj $eventDeadlineKind"
+            } else {
+                eventDeadlineKind
+            }
+        } else {
+            eventSeed
+                .replace(Regex("""(?i)\b(?:please|mujhe|mere ko|remind\s+(?:me|karna|krna|kar\s+do|karo|de|dena)?|set\s+(?:a\s+|an?\s+)?reminder|reminder\s+(?:set\s+)?(?:karna|kar\s+do|laga\s+do|lagao)?|yaad\s+dila(?:na|\s+do|\s+dena)?|yaad\s+rakhna|utha\s+de(?:na)?|alarm\s+(?:set\s+)?(?:kar\s+do|laga\s+do|karna)?|bhul|bhool|na|naa|rha|raha|rahi|jau|jaaun|jaau|karna|krna|kar|miss|ho|me|mein|main|hai|hoga|kal|aaj|parso|tomorrow|today)\b"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim(' ', ',', '-', ':', '.')
+                .replace(Regex("""(?i)^(?:ki|ka|ke)\s+"""), "")
+                .trim()
+        }
 
         val title = if (hasAlarmCue && !hasRemCue) {
             rawTitle.ifBlank { "Task AI alarm" }.take(120)
@@ -1069,7 +1213,12 @@ class OfflineBrain(
         )
     }
 
-    private data class TimeMatch(val target: ZonedDateTime, val endCharIdx: Int, val matchedSubstring: String)
+    private data class TimeMatch(
+        val target: ZonedDateTime,
+        val endCharIdx: Int,
+        val matchedSubstring: String,
+        val separatedDayPrefix: String? = null,
+    )
 
     private fun findDateAndTimeMatch(normalized: String, now: ZonedDateTime): TimeMatch? {
         val relRx = Regex("""(?i)\b(\d{1,4})\s*(min|mins|minute|minutes|ghante|ghanta|hour|hours)\s*(?:baad|later)?\b""")
@@ -1089,7 +1238,18 @@ class OfflineBrain(
             """(?i)(?:(aaj|today|kal|tomorrow|parso)\s+)?(?:(am|pm|subah|morning|savere|shaam|sham|evening|raat|night|dophar|dopahar|afternoon)\s*(?:ke|ko|me|mein|pe|par)?\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|बजे)?(?:\s*(?:ke|ko|me|mein|pe|par))?(?:\s*(am|pm|subah|morning|savere|shaam|sham|evening|raat|night|dophar|dopahar|afternoon))?"""
         )
         for (m in rx.findAll(normalized)) {
-            val dayTok = m.groupValues[1].lowercase(Locale.ROOT)
+            val inlineDay = m.groupValues[1].lowercase(Locale.ROOT)
+            var separatedDay: String? = null
+            val dayTok = if (inlineDay.isNotBlank()) {
+                inlineDay
+            } else {
+                val prefix = normalized.substring(0, m.range.first)
+                val lastDay = Regex("""(?i)\b(aaj|today|kal|tomorrow|parso)\b""").findAll(prefix).lastOrNull()
+                if (lastDay != null) {
+                    separatedDay = lastDay.value
+                    lastDay.groupValues[1].lowercase(Locale.ROOT)
+                } else ""
+            }
             val prePeriod = m.groupValues[2].lowercase(Locale.ROOT)
             val hour = m.groupValues[3].toIntOrNull() ?: continue
             val min = m.groupValues[4].toIntOrNull() ?: 0
@@ -1109,8 +1269,13 @@ class OfflineBrain(
                     (hour % 12) + 12
                 }
                 hour in 13..23 -> hour
+                suffix == "baje" || suffix == "बजे" -> when (hour) {
+                    12 -> 12
+                    in 7..11 -> hour
+                    in 1..6 -> hour + 12
+                    else -> continue
+                }
                 else -> {
-                    // Bare "11 baje" without period/am/pm when context had dayTok or ambiguous
                     if (hour !in 1..12) continue
                     val candAm = now.toLocalDate().atTime(hour % 12, min).atZone(now.zone)
                     if (dayTok.isBlank()) {
@@ -1127,7 +1292,7 @@ class OfflineBrain(
             }
             var zdt = baseDate.atTime(h24, min, 0, 0).atZone(now.zone)
             if (dayTok.isBlank() && !zdt.isAfter(now)) zdt = zdt.plusDays(1)
-            return TimeMatch(zdt, m.range.last + 1, m.value)
+            return TimeMatch(zdt, m.range.last + 1, m.value, separatedDay)
         }
         return null
     }
@@ -1145,8 +1310,12 @@ class OfflineBrain(
     ): BrainResponse? {
         val draft = dialogue.activeSlotDraft ?: return null
         val q = raw.trim()
-        // If user asks an unrelated question or triggers another topic (like "uske liye tips do"), yield cleanly.
+        val nluQ = normalizeEventTypos(timeNormalized)
+        val isCompleteNewExamOrReminder = (Deadlines.kind(nluQ) != null && (hasExplicitClock(nluQ) || extractDateIsoAndLabel(nluQ, now).first != null)) ||
+            ((hasReminderCue(nluQ) || hasForgetPreventionCue(nluQ)) && hasExplicitClock(nluQ))
+        // If user asks an unrelated question, starts a complete new exam/reminder, or triggers another topic, yield cleanly.
         if (q.endsWith('?') ||
+            isCompleteNewExamOrReminder ||
             Regex("""(?i)\b(?:tips|explain|revise|notes|summary|schedule|pending|list|open|search|plan|working style)\b""").containsMatchIn(q) ||
             (mlIntent in setOf("ASK_HABITS", "RECALL_MEMORY", "OPEN_APP", "SEARCH_IN_APP", "PLAN_SCHEDULE") && mlConf >= 0.65)
         ) {
@@ -1401,9 +1570,19 @@ class OfflineBrain(
     }
 
     private fun extractCleanEventSubject(q: String, kind: String): String {
-        var working = q.trim()
+        var working = normalizeEventTypos(q.trim())
         extractEventVenue(working)?.let { venue ->
             working = working.replace(venue, " ", ignoreCase = true)
+        }
+        val kiMatch = Regex("""(?i)^(.+?)\b(?:ki|that)\s+(.+)$""").matchEntire(working)
+        if (kiMatch != null) {
+            val pre = kiMatch.groupValues[1]
+            val post = kiMatch.groupValues[2]
+            if (hasForgetPreventionCue(pre) || hasReminderCue(pre) ||
+                Regex("""(?i)\b(?:bhul|bhool|karna|krna|rha|raha|rahi|jau|jaaun|jaau|yaad|remind)\b""").containsMatchIn(pre)
+            ) {
+                if (post.isNotBlank()) working = post
+            }
         }
         val stripped = working
             .replace(Regex("""\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4})\b"""), " ")
@@ -1411,13 +1590,35 @@ class OfflineBrain(
             .replace(Regex("""(?i)\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)\b"""), " ")
             .replace(Regex("""(?i)\b(?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|ravivar)\b"""), " ")
             .replace(Regex("""(?i)\b(?:kal|aaj|parso|tomorrow|today|day after tomorrow|subah|shaam|sham|raat|dophar|dopahar|morning|evening|night|afternoon|savere)\b"""), " ")
-            .replace(Regex("""(?i)\b(?:mera|meri|mere|my|i|have|got|is|on|at|in|for|of|the|a|an|ka|ki|ke|ko|me|mein|pe|par|hai|hoga|lagana|laga|set|karna|kar|do|ek|yaad|dila|alarm|reminder|paper|datesheet|away|baad|later)\b"""), " ")
+            .replace(Regex("""(?i)\b(?:mera|meri|mere|my|i|have|got|is|on|at|in|for|of|the|a|an|ka|ki|ke|ko|me|mein|main|pe|par|hai|hoga|lagana|laga|set|karna|krna|kar|do|ek|yaad|rakhna|dila|dilana|dilaun|bhul|bhool|na|naa|rha|raha|rahi|jau|jaaun|jaau|miss|ho|alarm|reminder|remind|paper|datesheet|away|baad|later)\b"""), " ")
             .replace(Regex("""(?i)\b${Regex.escape(kind)}\b"""), " ")
             .replace(Regex("""[^\p{L}\p{N} .&-]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        return stripped.take(80)
+        return formatSubjectCasing(stripped).take(80)
     }
+
+    private fun formatSubjectCasing(raw: String): String {
+        if (raw.isBlank()) return ""
+        val acronyms = setOf("os", "dbms", "cn", "dsa", "oops", "oop", "toc", "coa", "ai", "ml", "dl", "sql", "gate", "jee", "neet", "upsc", "cat", "gre")
+        val stopLower = setOf("at", "in", "on", "near", "the", "a", "an", "and", "or", "for", "of", "to")
+        return raw.split(' ').filter { it.isNotBlank() }.mapIndexed { idx, w ->
+            val low = w.lowercase(Locale.ROOT)
+            when {
+                low in acronyms -> low.uppercase(Locale.ROOT)
+                idx == 0 && low !in stopLower -> w.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                else -> w
+            }
+        }.joinToString(" ")
+    }
+
+    private fun normalizeEventTypos(raw: String): String = raw
+        .replace(Regex("""(?i)\bexm\b"""), "exam")
+        .replace(Regex("""(?i)\bpapr\b"""), "paper")
+        .replace(Regex("""(?i)\bsubh\b"""), "subah")
+        .replace(Regex("""(?i)\bsham\b"""), "shaam")
+        .replace(Regex("""(?i)\b(?:assgn|assgnmnt|asignmnt)\b"""), "assignment")
+        .replace(Regex("""(?i)\b(?:hackthon|hackaton)\b"""), "hackathon")
 
     private fun parseDeadlineBareBaje(normalized: String): Pair<Int, Int>? {
         val m = Regex("""(?i)\b(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे)\b""").find(normalized) ?: return null
@@ -1427,8 +1628,8 @@ class OfflineBrain(
         val h24 = when (h) {
             in 13..23 -> h
             12 -> 12
-            in 4..11 -> h
-            in 1..3 -> h + 12
+            in 7..11 -> h
+            in 1..6 -> h + 12
             else -> return null
         }
         return h24 to min
@@ -1471,8 +1672,14 @@ class OfflineBrain(
         return stripped.takeIf { it.length in 2..200 && it.length < q.trim().length }
     }
 
+    private fun hasExplicitReminderCommandCue(q: String): Boolean =
+        Regex("""(?i)\b(?:remind(?:\s+(?:me|karna|krna|kar|karo|dila|de|dena))?|reminder|yaad\s+dila(?:na|\s+do|\s+dena)?|yaad\s+rakhna)\b""").containsMatchIn(q)
+
+    private fun hasForgetPreventionCue(q: String): Boolean =
+        Regex("""(?i)\b(?:bhul\s*naa?|bhool\s*naa?|bhulna|bhoolna|miss\s+na\s+ho)\b""").containsMatchIn(q)
+
     private fun hasReminderCue(q: String): Boolean =
-        Regex("""(?i)\b(?:remind|reminder|yaad dila|yaad dilana)\b""").containsMatchIn(q)
+        hasExplicitReminderCommandCue(q) || hasForgetPreventionCue(q)
 
     private fun hasExplicitClock(q: String): Boolean =
         Regex("""(?i)\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)|(?:am|pm|subah|morning|savere|dophar|dopahar|afternoon|shaam|sham|evening|raat|night)\s*(?:me|mein|ke|ko|pe|par)?\s*\d{1,2}\b|in \d+ (?:min|mins|minute|minutes|hour|hours)|\d+\s*(?:min|minute|minutes|ghante|hour)\s*baad)\b""").containsMatchIn(q)

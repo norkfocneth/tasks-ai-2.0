@@ -14,6 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
 
@@ -102,6 +103,10 @@ interface Rows {
 
     @Query("SELECT * FROM RowData WHERE kind='Captured' AND done=0 ORDER BY id DESC") suspend fun activeCaptures(): List<RowData>
 
+    @Query("SELECT * FROM RowData") suspend fun allRows(): List<RowData>
+
+    @Query("DELETE FROM RowData WHERE id IN (:ids)") suspend fun deleteByIds(ids: List<Long>)
+
     @Query("DELETE FROM RowData WHERE kind IN ('You','Assistant')") suspend fun clearChat()
 }
 
@@ -165,12 +170,23 @@ class TaskApp : Application(), androidx.work.Configuration.Provider {
     override val workManagerConfiguration by lazy { androidx.work.Configuration.Builder().build() }
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val decryptCache = ConcurrentHashMap<Pair<Long, String>, String>()
+    private val isRobolectric: Boolean
+        get() = android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+    private var testDbExecutor: java.util.concurrent.ExecutorService? = null
 
-    val db by lazy {
-        Room.databaseBuilder(this, TaskDb::class.java, "taskai.db")
+    private val dbDelegate = lazy {
+        val builder = Room.databaseBuilder(this, TaskDb::class.java, "taskai.db")
             .addMigrations(deadlineMigration, MIGRATION_2_3)
-            .build()
+        if (isRobolectric) {
+            val exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "taskai-robolectric-db")
+            }.also { testDbExecutor = it }
+            builder.setQueryExecutor(exec)
+            builder.setTransactionExecutor(exec)
+        }
+        builder.build()
     }
+    val db by dbDelegate
     val vault by lazy { Vault() }
     val gemini by lazy { Gemini(this) }
     internal val brain by lazy { LocalBrainCoordinator(this) }
@@ -232,6 +248,17 @@ class TaskApp : Application(), androidx.work.Configuration.Provider {
             )
         }
 
+    internal suspend fun purgeStaleFocusRows(): Int = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val staleIds = rows.allRows().mapNotNull { row ->
+            val plain = openBodySafe(row.id, row.body)
+            if (plain.contains("Focus complete", ignoreCase = true)) row.id else null
+        }
+        if (staleIds.isNotEmpty()) {
+            staleIds.chunked(200).forEach { chunk -> rows.deleteByIds(chunk) }
+        }
+        staleIds.size
+    }
+
     override fun onCreate() {
         super.onCreate()
         GuardianManager.hydrate(this)
@@ -241,9 +268,33 @@ class TaskApp : Application(), androidx.work.Configuration.Provider {
             }
             java.io.File(filesDir, "gemma.task").delete()
             java.io.File(filesDir, "qwen3.litertlm").delete()
+            runCatching { purgeStaleFocusRows() }
             runCatching { brain.ensureReady() }
+            if (!isRobolectric) {
+                runCatching { VoicePackManager.clearLegacyVoicePacks(this@TaskApp) }
+                runCatching { VoicePackManager.warmUpIfInstalled(this@TaskApp) }
+            }
         }
         Alerts.channels(this)
-        RestoreWorker.enqueue(this)
+        if (!isRobolectric) {
+            RestoreWorker.enqueue(this)
+        }
+    }
+
+    internal fun closeForTests() {
+        runCatching { appScope.cancel() }
+        decryptCache.clear()
+        GuardianManager.resetForTests()
+        val exec = testDbExecutor
+        if (dbDelegate.isInitialized()) {
+            if (exec != null) {
+                runCatching {
+                    exec.submit { runCatching { dbDelegate.value.close() } }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            } else {
+                runCatching { dbDelegate.value.close() }
+            }
+        }
+        exec?.let { runCatching { it.shutdownNow() } }
     }
 }

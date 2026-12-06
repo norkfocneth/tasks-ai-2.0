@@ -4,15 +4,15 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import dev.taskai.domain.HinglishTtsNormalizer
-import java.io.File
+import dev.taskai.domain.TtsClauseBuffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,14 +21,57 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Low-latency (<200ms) custom-tuned Android System TextToSpeech wrapper.
- * Streams sentence-by-sentence directly through device TTS hardware without heavy neural packs,
- * supporting mood-adapted Hinglish/English intonation and instant barge-in cancellation.
+ * Low-latency offline speech wrapper:
+ * - Routes through downloaded sherpa-onnx neural packs (Piper Hindi/Hinglish or Kokoro English)
+ *   when enabled/available via VoicePackManager's shared cancellable AudioTrack
+ * - Falls back seamlessly to Android System TextToSpeech preferring QUALITY_VERY_HIGH local Indian
+ *   voices with natural punctuation normalization and inter-sentence pause chunking.
  */
 internal class IslandSpeech(private val context: Context) {
     companion object {
         const val VOICE_KEY = "island_tts_voice"
         const val SPEED_KEY = "island_tts_speed"
+        const val CLAUSE_PAUSE_MS = 85L
+
+        /**
+         * Ranks offline Hindi/English voices, preferring:
+         * 1. Explicit user-saved voice name
+         * 2. QUALITY_VERY_HIGH (>= 500)
+         * 3. Local neural Indian signature (country == "IN" and "-local" or "neural" in name)
+         * 4. Indian English / Hindi locale (country == "IN")
+         * 5. Highest quality score
+         */
+        fun selectBestOfflineVoice(
+            voices: Collection<Voice>,
+            targetLang: String,
+            savedVoiceName: String? = null,
+        ): Voice? {
+            val offline = voices.filter {
+                !it.isNetworkConnectionRequired &&
+                    it.locale.language in setOf("hi", "en") &&
+                    "notInstalled" !in it.features
+            }
+            if (offline.isEmpty()) return null
+
+            val saved = savedVoiceName?.trim()?.takeIf { it.isNotEmpty() }
+            if (saved != null) {
+                offline.firstOrNull { it.name == saved && it.locale.language == targetLang }?.let { return it }
+                offline.firstOrNull { it.name == saved }?.let { return it }
+            }
+
+            val ranking = compareByDescending<Voice> { it.quality >= Voice.QUALITY_VERY_HIGH }
+                .thenByDescending {
+                    it.locale.country.equals("IN", ignoreCase = true) &&
+                        (it.name.contains("-local", ignoreCase = true) ||
+                            it.name.contains("neural", ignoreCase = true))
+                }
+                .thenByDescending { it.locale.country.equals("IN", ignoreCase = true) }
+                .thenByDescending { it.quality }
+                .thenBy { it.name }
+
+            return offline.filter { it.locale.language == targetLang }.sortedWith(ranking).firstOrNull()
+                ?: offline.sortedWith(ranking).firstOrNull()
+        }
 
         /** Soft 60ms listening-to-thinking chime so voice transitions feel snappy. */
         suspend fun playSoftAckChime() = withContext(Dispatchers.IO) {
@@ -73,9 +116,11 @@ internal class IslandSpeech(private val context: Context) {
     private val playbackLock = Any()
     private val initialized = CompletableDeferred<Boolean>()
     private val engine = TextToSpeech(context.applicationContext) { initialized.complete(it == TextToSpeech.SUCCESS) }
+    private val stopRequested = AtomicBoolean(false)
 
-    private var player: MediaPlayer? = null
-    private var clip: File? = null
+    @Volatile
+    internal var systemTtsFallbackForTests: ((text: String, allowNeural: Boolean) -> Boolean)? = null
+
     private var activeUtteranceDone: CompletableDeferred<Boolean>? = null
     private var activeAudioCallback: ((Float) -> Unit)? = null
 
@@ -87,28 +132,20 @@ internal class IslandSpeech(private val context: Context) {
             !it.isNetworkConnectionRequired &&
                 it.locale.language in setOf("hi", "en") &&
                 "notInstalled" !in it.features
-        }.sortedWith(compareBy<Voice> { it.locale.language }.thenBy { it.name })
+        }.sortedWith(
+            compareBy<Voice> { it.locale.language }
+                .thenByDescending { it.quality >= Voice.QUALITY_VERY_HIGH }
+                .thenByDescending { it.locale.country.equals("IN", ignoreCase = true) }
+                .thenByDescending { it.quality }
+                .thenBy { it.name }
+        )
     }
 
     private fun prepareTtsVoice(useHindi: Boolean, voiceName: String?): Boolean {
         val targetLang = if (useHindi) "hi" else "en"
         val allVoices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptyList())
-        val offlineVoices = allVoices.filter {
-            !it.isNetworkConnectionRequired &&
-                it.locale.language in setOf("hi", "en") &&
-                "notInstalled" !in it.features
-        }.sortedWith(
-            compareBy<Voice> { it.locale.language }
-                .thenByDescending { it.locale.country == "IN" }
-                .thenByDescending { it.quality }
-                .thenBy { it.name }
-        )
-
         val savedVoice = voiceName ?: IslandAppearance.prefs(context).getString(VOICE_KEY, null)
-        val choice = offlineVoices.firstOrNull { it.name == savedVoice && it.locale.language == targetLang }
-            ?: offlineVoices.firstOrNull { it.locale.language == targetLang }
-            ?: offlineVoices.firstOrNull { it.name == savedVoice }
-            ?: offlineVoices.firstOrNull()
+        val choice = selectBestOfflineVoice(allVoices, targetLang, savedVoice)
 
         if (choice != null && runCatching { engine.setVoice(choice) == TextToSpeech.SUCCESS }.getOrDefault(false)) {
             return true
@@ -135,45 +172,80 @@ internal class IslandSpeech(private val context: Context) {
     }
 
     suspend fun say(text: String, voiceName: String? = null, mood: String = "NEUTRAL"): Boolean {
-        if (!warmUp()) return false
+        stopRequested.set(false)
+        if (voiceName == null && sayNeural(text, mood)) {
+            return true
+        }
+        if (stopRequested.get() || !warmUp() || stopRequested.get()) return false
         val (chunks, useHindi) = prepareSpokenText(text)
         if (chunks.isEmpty()) return false
-        clearPlayback()
+        clearPlaybackInternal()
         synchronized(playbackLock) {
+            if (stopRequested.get()) return false
             prepareTtsVoice(useHindi, voiceName)
             applyTunedProsody(mood)
             chunks.forEachIndexed { idx, clause ->
                 val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 if (engine.speak(clause, mode, null, "island-reply-$idx") == TextToSpeech.ERROR) return false
+                if (idx < chunks.lastIndex) {
+                    engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "island-reply-$idx-pause")
+                }
             }
         }
         return true
     }
 
-    /** Speaks sentence-by-sentence via low-latency Android TextToSpeech and awaits completion cleanly. */
+    /** Speaks sentence-by-sentence via neural TTS when active, or low-latency Android TextToSpeech. */
     suspend fun sayBlocking(
         text: String,
         voiceName: String? = null,
         mood: String = "NEUTRAL",
         onAudioLevel: ((Float) -> Unit)? = null,
+    ): Boolean = sayBlocking(
+        text = text,
+        voiceName = voiceName,
+        mood = mood,
+        allowNeural = true,
+        onAudioLevel = onAudioLevel,
+    )
+
+    suspend fun sayBlocking(
+        text: String,
+        voiceName: String? = null,
+        mood: String = "NEUTRAL",
+        allowNeural: Boolean,
+        onAudioLevel: ((Float) -> Unit)? = null,
     ): Boolean {
-        if (!warmUp()) return false
+        if (allowNeural) {
+            stopRequested.set(false)
+            if (voiceName == null && sayNeural(text, mood, onAudioLevel = onAudioLevel)) {
+                return true
+            }
+        }
+        if (stopRequested.get()) return false
+        systemTtsFallbackForTests?.let { hook ->
+            return hook(text, allowNeural)
+        }
+        if (!warmUp() || stopRequested.get()) return false
         val (chunks, useHindi) = prepareSpokenText(text)
         if (chunks.isEmpty()) return false
 
-        clearPlayback()
+        clearPlaybackInternal()
         val done = CompletableDeferred<Boolean>()
         val prefix = "island-live-${System.nanoTime()}"
         val lastId = "$prefix-${chunks.lastIndex}"
         try {
             synchronized(playbackLock) {
+                if (stopRequested.get()) return false
                 activeUtteranceDone = done
                 activeAudioCallback = onAudioLevel
                 prepareTtsVoice(useHindi, voiceName)
                 applyTunedProsody(mood)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        if (utteranceId?.startsWith(prefix) == true) onAudioLevel?.invoke(0.68f)
+                        if (utteranceId?.startsWith(prefix) == true && !utteranceId.endsWith("-pause")) {
+                            onAudioLevel?.invoke(0.68f)
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
@@ -211,6 +283,9 @@ internal class IslandSpeech(private val context: Context) {
                         done.complete(false)
                         return false
                     }
+                    if (idx < chunks.lastIndex) {
+                        engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "$prefix-$idx-pause")
+                    }
                 }
             }
             return withTimeoutOrNull(45_000) { done.await() } ?: false
@@ -221,9 +296,8 @@ internal class IslandSpeech(private val context: Context) {
     }
 
     /**
-     * Streams clauses/tokens directly into Android TextToSpeech for near-instant time-to-first-audio.
-     * Buffers token fragments into natural clauses, queues clause #0 immediately with QUEUE_FLUSH,
-     * and aborts cleanly on barge-in or coroutine cancellation.
+     * Streams clauses/tokens directly into Neural/Remote TTS (when active) or Android TextToSpeech
+     * for near-instant time-to-first-audio, supporting inter-sentence pauses and barge-in cancellation.
      */
     suspend fun speakStreamed(
         clauses: Flow<String>,
@@ -232,20 +306,140 @@ internal class IslandSpeech(private val context: Context) {
         onFirstAudio: (() -> Unit)? = null,
         onAudioLevel: ((Float) -> Unit)? = null,
     ): Boolean {
-        if (!warmUp()) return false
-        clearPlayback()
+        stopRequested.set(false)
+        val selectedPack = VoicePackManager.selectedPackId(context)
+        val isRemoteVoice = selectedPack == VoicePackManager.MODE_EDGE_NEURAL ||
+            selectedPack == VoicePackManager.MODE_CUSTOM_API
+        val neuralAvailable = voiceName == null &&
+            selectedPack != VoicePackManager.MODE_SYSTEM &&
+            (isRemoteVoice || VoicePackManager.isAnyPackDownloaded(context))
+
+        if (neuralAvailable) {
+            val clauseBuffer = TtsClauseBuffer()
+            val queueLock = Any()
+            val fullCollected = StringBuilder()
+            val devanagariTail = StringBuilder()
+            val emittedClauses = ArrayList<String>()
+            var firstFired = false
+            var highestStartedIndex = -1
+            var devanagariSeen = false
+            val effectiveSpeed = computeEffectiveSpeed(mood)
+
+            val clauseFlow = kotlinx.coroutines.flow.flow {
+                suspend fun emitReadyClauses(flushAll: Boolean) {
+                    val ready = if (flushAll) {
+                        clauseBuffer.flush(neural = true)
+                    } else {
+                        clauseBuffer.drainReady(neural = true)
+                    }
+                    for (chunk in ready) {
+                        if (!isRemoteVoice && devanagariSeen) {
+                            synchronized(queueLock) { devanagariTail.append(chunk.text).append(' ') }
+                            continue
+                        }
+                        if (!isRemoteVoice && HinglishTtsNormalizer.hasDevanagari(chunk.text)) {
+                            devanagariSeen = true
+                            synchronized(queueLock) { devanagariTail.append(chunk.text).append(' ') }
+                            continue
+                        }
+                        synchronized(queueLock) { emittedClauses.add(chunk.text) }
+                        emit(VoicePackManager.StreamClause(chunk.text, chunk.pauseAfterMs))
+                    }
+                }
+
+                clauses.collect { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        synchronized(queueLock) { fullCollected.append(chunk) }
+                        if (!isRemoteVoice && devanagariSeen) {
+                            synchronized(queueLock) { devanagariTail.append(chunk) }
+                        } else {
+                            clauseBuffer.append(chunk)
+                            emitReadyClauses(flushAll = false)
+                        }
+                    }
+                }
+                if (isRemoteVoice || !devanagariSeen) {
+                    emitReadyClauses(flushAll = true)
+                }
+            }
+
+            val spokeStream = VoicePackManager.speakNeuralClauseStream(
+                context = context,
+                clauses = clauseFlow,
+                speed = effectiveSpeed,
+                onFirstAudio = {
+                    if (!firstFired) {
+                        firstFired = true
+                        onFirstAudio?.invoke()
+                    }
+                },
+                onAudioLevel = onAudioLevel,
+                onClauseStarted = { idx ->
+                    if (idx > highestStartedIndex) highestStartedIndex = idx
+                },
+            )
+
+            if (stopRequested.get()) {
+                return false
+            }
+
+            val devanagariRest = synchronized(queueLock) { devanagariTail.toString().trim() }
+            if (spokeStream) {
+                if (devanagariRest.isNotBlank()) {
+                    sayBlocking(devanagariRest, voiceName, mood, allowNeural = false, onAudioLevel = onAudioLevel)
+                }
+                return true
+            }
+
+            if (firstFired) {
+                val unplayedFromQueue = synchronized(queueLock) {
+                    val startIdx = (highestStartedIndex + 1).coerceAtLeast(0)
+                    if (startIdx < emittedClauses.size) {
+                        emittedClauses.subList(startIdx, emittedClauses.size).joinToString(" ")
+                    } else {
+                        ""
+                    }
+                }
+                val remainingUnplayed = listOf(unplayedFromQueue, devanagariRest)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                    .trim()
+                return if (remainingUnplayed.isNotBlank()) {
+                    sayBlocking(remainingUnplayed, voiceName, mood, allowNeural = false, onAudioLevel = onAudioLevel)
+                } else {
+                    true
+                }
+            }
+
+            val fullFallback = synchronized(queueLock) { fullCollected.toString().trim() }
+            if (fullFallback.isNotBlank()) {
+                return sayBlocking(fullFallback, voiceName, mood, allowNeural = false, onAudioLevel = onAudioLevel)
+            }
+        }
+
+        if (stopRequested.get()) return false
+        systemTtsFallbackForTests?.let { hook ->
+            val collected = StringBuilder()
+            clauses.collect { collected.append(it) }
+            if (stopRequested.get()) return false
+            val text = collected.toString().trim()
+            return if (text.isNotEmpty()) hook(text, false) else false
+        }
+        if (!warmUp() || stopRequested.get()) return false
+        clearPlaybackInternal()
 
         val done = CompletableDeferred<Boolean>()
         val prefix = "island-stream-${System.nanoTime()}"
-        val buffer = StringBuilder()
+        val clauseBuffer = TtsClauseBuffer()
         var clauseIndex = 0
+        var pendingPauseMs = 0L
         var lastQueuedId: String? = null
         var lastCompletedId: String? = null
         var streamEnded = false
         var firstAudioFired = false
         var voicePreparedForHindi: Boolean? = null
 
-        fun queueClause(rawClause: String) {
+        fun queueClause(rawClause: String, pauseAfterMs: Long) {
             val clean = HinglishTtsNormalizer.sanitizeForSpeech(rawClause)
             if (clean.isBlank()) return
             val useHindi = HinglishTtsNormalizer.shouldUseHindiVoice(clean)
@@ -264,9 +458,13 @@ internal class IslandSpeech(private val context: Context) {
                     voicePreparedForHindi = useHindi
                 }
                 val id = "$prefix-$clauseIndex"
+                if (clauseIndex > 0 && pendingPauseMs > 0L) {
+                    engine.playSilentUtterance(pendingPauseMs, TextToSpeech.QUEUE_ADD, "$prefix-pause-$clauseIndex")
+                }
                 val mode = if (clauseIndex == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 lastQueuedId = id
                 clauseIndex++
+                pendingPauseMs = pauseAfterMs
                 if (engine.speak(spoken, mode, null, id) == TextToSpeech.ERROR) {
                     done.complete(false)
                 }
@@ -274,14 +472,13 @@ internal class IslandSpeech(private val context: Context) {
         }
 
         fun drainReadyClauses(flushAll: Boolean) {
-            while (buffer.isNotEmpty()) {
-                val text = buffer.toString()
-                val splitIdx = findClauseCut(text, flushAll)
-                if (splitIdx < 0) break
-                val head = text.substring(0, splitIdx).trim()
-                buffer.delete(0, splitIdx)
-                if (head.isNotBlank()) queueClause(head)
-                while (buffer.isNotEmpty() && buffer[0].isWhitespace()) buffer.deleteCharAt(0)
+            val ready = if (flushAll) {
+                clauseBuffer.flush(neural = false)
+            } else {
+                clauseBuffer.drainReady(neural = false)
+            }
+            for (chunk in ready) {
+                if (chunk.text.isNotBlank()) queueClause(chunk.text, chunk.pauseAfterMs)
             }
         }
 
@@ -293,7 +490,7 @@ internal class IslandSpeech(private val context: Context) {
                 applyTunedProsody(mood)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        if (utteranceId?.startsWith(prefix) == true) {
+                        if (utteranceId?.startsWith(prefix) == true && !utteranceId.contains("-pause-")) {
                             if (!firstAudioFired) {
                                 firstAudioFired = true
                                 onFirstAudio?.invoke()
@@ -303,7 +500,7 @@ internal class IslandSpeech(private val context: Context) {
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId?.startsWith(prefix) == true) {
+                        if (utteranceId?.startsWith(prefix) == true && !utteranceId.contains("-pause-")) {
                             val allFinished = synchronized(playbackLock) {
                                 lastCompletedId = utteranceId
                                 streamEnded && utteranceId == lastQueuedId
@@ -342,7 +539,7 @@ internal class IslandSpeech(private val context: Context) {
             clauses.collect { chunk ->
                 if (done.isCompleted) return@collect
                 if (chunk.isNotEmpty()) {
-                    buffer.append(chunk)
+                    clauseBuffer.append(chunk)
                     drainReadyClauses(flushAll = false)
                 }
             }
@@ -368,79 +565,51 @@ internal class IslandSpeech(private val context: Context) {
         }
     }
 
-    private fun findClauseCut(text: String, flushAll: Boolean): Int {
-        for (i in text.indices) {
-            val ch = text[i]
-            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n' || ch == '।') {
-                return i + 1
-            }
-            if (i >= 45 && (ch == ',' || ch == ';' || ch == ':')) {
-                return i + 1
-            }
+    private fun computeEffectiveSpeed(mood: String): Float {
+        val baseSpeed = IslandAppearance.prefs(context).getFloat(SPEED_KEY, 1.06f).coerceIn(0.82f, 1.40f)
+        val moodScale = when (mood) {
+            "STRESSED_ANXIOUS" -> 0.93f
+            "TIRED_LOW" -> 0.94f
+            "FRUSTRATED_STUCK" -> 0.97f
+            "HAPPY_WIN" -> 1.05f
+            else -> 1.0f
         }
-        if (text.length >= 135) {
-            val space = text.lastIndexOf(' ', 135)
-            return if (space > 20) space + 1 else 135
-        }
-        return if (flushAll && text.isNotBlank()) text.length else -1
+        return (baseSpeed * moodScale).coerceIn(0.80f, 1.45f)
     }
 
     private fun applyTunedProsody(mood: String) {
-        val baseSpeed = IslandAppearance.prefs(context).getFloat(SPEED_KEY, 1.06f).coerceIn(0.82f, 1.40f)
-        val (moodScale, pitch) = when (mood) {
-            "STRESSED_ANXIOUS" -> 0.93f to 0.98f
-            "TIRED_LOW" -> 0.94f to 0.97f
-            "FRUSTRATED_STUCK" -> 0.97f to 0.99f
-            "HAPPY_WIN" -> 1.05f to 1.06f
-            else -> 1.0f to 1.02f
+        val pitch = when (mood) {
+            "STRESSED_ANXIOUS" -> 0.98f
+            "TIRED_LOW" -> 0.97f
+            "FRUSTRATED_STUCK" -> 0.99f
+            "HAPPY_WIN" -> 1.06f
+            else -> 1.02f
         }
         runCatching {
-            engine.setSpeechRate((baseSpeed * moodScale).coerceIn(0.80f, 1.45f))
+            engine.setSpeechRate(computeEffectiveSpeed(mood))
             engine.setPitch(pitch)
         }
     }
 
-    suspend fun sayNeural(pcm: ByteArray) {
-        require(pcm.isNotEmpty() && pcm.size % 2 == 0 && pcm.size <= 2_880_000) { "Invalid reply audio." }
-        stop()
-        val wav = File.createTempFile("island-tts-", ".wav", context.cacheDir)
-        synchronized(playbackLock) { clip = wav }
-        try {
-            withContext(Dispatchers.IO) {
-                val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-                header.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray())
-                    .putInt(16).putShort(1).putShort(1).putInt(24000).putInt(48000)
-                    .putShort(2).putShort(16).put("data".toByteArray()).putInt(pcm.size)
-                wav.outputStream().use { it.write(header.array()); it.write(pcm) }
-            }
-            val audio = MediaPlayer()
-            synchronized(playbackLock) {
-                if (clip != wav) {
-                    audio.release()
-                    return
-                }
-                player = audio
-            }
-            audio.setDataSource(wav.absolutePath)
-            audio.setOnCompletionListener { if (synchronized(playbackLock) { player === it }) clearPlayback() }
-            audio.setOnErrorListener { source, _, _ ->
-                if (synchronized(playbackLock) { player === source }) clearPlayback()
-                true
-            }
-            audio.setOnPreparedListener { if (synchronized(playbackLock) { player === it }) it.start() }
-            audio.prepareAsync()
-        } catch (e: Exception) {
-            if (synchronized(playbackLock) { clip == wav }) clearPlayback()
-            wav.delete()
-            throw e
-        }
-    }
+    suspend fun sayNeural(
+        text: String,
+        mood: String = "NEUTRAL",
+        onFirstAudio: (() -> Unit)? = null,
+        onAudioLevel: ((Float) -> Unit)? = null,
+    ): Boolean = VoicePackManager.speakNeural(
+        context = context,
+        text = text,
+        speed = computeEffectiveSpeed(mood),
+        onFirstAudio = onFirstAudio,
+        onAudioLevel = onAudioLevel,
+    )
 
     fun talking(): Boolean = synchronized(playbackLock) {
-        engine.isSpeaking || player != null
+        engine.isSpeaking || VoicePackManager.isNeuralPlaying()
     }
 
-    fun clearPlayback() {
+    private fun clearPlaybackInternal() {
+        VoicePackManager.stopPlayback()
         val pendingDone: CompletableDeferred<Boolean>?
         val cb: ((Float) -> Unit)?
         synchronized(playbackLock) {
@@ -449,14 +618,14 @@ internal class IslandSpeech(private val context: Context) {
             cb = activeAudioCallback
             activeAudioCallback = null
             runCatching { engine.stop() }
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            player = null
-            runCatching { clip?.delete() }
-            clip = null
         }
         cb?.invoke(0f)
         pendingDone?.complete(false)
+    }
+
+    fun clearPlayback() {
+        stopRequested.set(true)
+        clearPlaybackInternal()
     }
 
     fun stop() {

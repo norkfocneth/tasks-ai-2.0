@@ -5,6 +5,7 @@ import android.content.*
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.*
@@ -81,10 +82,13 @@ object Alerts {
             channel != null && channel.importance >= NotificationManager.IMPORTANCE_HIGH && channel.sound != null
     }
 
+    internal fun requestCodeFor(id: Long, time: Long, action: String): Int =
+        0x40000000 or (((id * 31L + time) * 31L + action.hashCode()).toInt() and 0x3FFFFFFF)
+
     fun scheduleVoice(ctx: Context, id: Long, time: Long) {
         val show = PendingIntent.getActivity(
             ctx,
-            0,
+            requestCodeFor(id, time, "voice_show"),
             Intent(ctx, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
@@ -173,7 +177,7 @@ object Alerts {
         if (canScheduleVoice(ctx)) {
             val show = PendingIntent.getActivity(
                 ctx,
-                0,
+                requestCodeFor(id, at, "speak_show"),
                 Intent(ctx, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE,
             )
@@ -296,7 +300,7 @@ object Alerts {
         )
         val open = PendingIntent.getActivity(
             app,
-            0,
+            requestCodeFor(id, at, "spoken_open"),
             Intent(app, MainActivity::class.java)
                 .setAction(MainActivity.OPEN_SPOKEN_REMINDER)
                 .setData(Uri.parse("taskai://spoken/$id")).putExtra("spoken_id", id)
@@ -314,7 +318,7 @@ object Alerts {
                     .setContentText(title)
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_REMINDER)
-                    .setOnlyAlertOnce(true)
+                    .setOnlyAlertOnce(false)
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     .setContentIntent(open)
                     .addAction(0, "Done · Thanks", token(app, id, at, "done"))
@@ -362,7 +366,7 @@ object Alerts {
                 .putExtra("due", time)
         return PendingIntent.getBroadcast(
             ctx,
-            0,
+            requestCodeFor(id, time, action),
             i,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -373,7 +377,12 @@ object Alerts {
         val targetAt = maxOf(System.currentTimeMillis() + 500, time)
         val pi = token(ctx, id, time, "deliver")
         if (canScheduleVoice(ctx)) {
-            val show = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            val show = PendingIntent.getActivity(
+                ctx,
+                requestCodeFor(id, time, "deliver_show"),
+                Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
             try {
                 alarms.setAlarmClock(AlarmManager.AlarmClockInfo(targetAt, show), pi)
                 return
@@ -451,7 +460,7 @@ object Alerts {
                 val open =
                     PendingIntent.getActivity(
                         app,
-                        0,
+                        requestCodeFor(id, time, "open"),
                         Intent(app, MainActivity::class.java),
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
@@ -539,69 +548,89 @@ class RestoreWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p)
 }
 
 class DueReceiver : BroadcastReceiver() {
+    companion object {
+        internal const val WAKELOCK_TAG = "TaskAI:DueReceiver"
+        internal const val WAKELOCK_TIMEOUT_MS = 60_000L
+
+        private fun releaseWakeLock(wl: PowerManager.WakeLock?) {
+            if (wl != null) {
+                runCatching {
+                    if (wl.isHeld) wl.release()
+                }
+            }
+        }
+    }
+
     override fun onReceive(ctx: Context, i: Intent) {
-        if (i.action == "speak") {
-            val app = ctx.applicationContext as TaskApp
-            val id = i.getLongExtra("id", -1)
-            val due = i.getLongExtra("due", 0)
-            val started = runCatching {
-                androidx.core.content.ContextCompat.startForegroundService(
-                    ctx,
-                    Intent(ctx, ReminderSpeechService::class.java).putExtra("id", id).putExtra("due", due),
-                )
-            }.isSuccess
-            if (!started) {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        val wl = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)?.apply {
+                setReferenceCounted(false)
+                acquire(WAKELOCK_TIMEOUT_MS)
+            }
+        }.getOrNull()
+        var asyncDelegated = false
+        try {
+            if (i.action == "speak") {
+                val app = ctx.applicationContext as TaskApp
+                val id = i.getLongExtra("id", -1)
+                val due = i.getLongExtra("due", 0)
+                val started = runCatching {
+                    androidx.core.content.ContextCompat.startForegroundService(
+                        ctx,
+                        Intent(ctx, ReminderSpeechService::class.java).putExtra("id", id).putExtra("due", due),
+                    )
+                }.isSuccess
+                if (!started) {
+                    val pending = goAsync()
+                    asyncDelegated = true
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                        try {
+                            Alerts.dueSpoken(app, id, due)
+                        } finally {
+                            releaseWakeLock(wl)
+                            pending.finish()
+                        }
+                    }
+                }
+                return
+            }
+            if (i.action == "voice_alarm" || i.action == "deliver") {
+                val action = i.action!!
                 val pending = goAsync()
+                asyncDelegated = true
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    try { Alerts.dueSpoken(app, id, due) } finally { pending.finish() }
+                    try {
+                        Alerts.handle(
+                            ctx.applicationContext as TaskApp,
+                            i.getLongExtra("id", -1),
+                            i.getLongExtra("due", 0),
+                            action,
+                        )
+                    } finally {
+                        releaseWakeLock(wl)
+                        pending.finish()
+                    }
                 }
+                return
             }
-            return
-        }
-        if (i.action == "voice_alarm") {
-            val pending = goAsync()
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                try {
-                    Alerts.handle(
-                        ctx.applicationContext as TaskApp,
-                        i.getLongExtra("id", -1),
-                        i.getLongExtra("due", 0),
-                        "voice_alarm",
-                    )
-                } finally {
-                    pending.finish()
-                }
+            val data =
+                workDataOf(
+                    "id" to i.getLongExtra("id", -1),
+                    "due" to i.getLongExtra("due", 0),
+                    "action" to i.action,
+                )
+            val request =
+                OneTimeWorkRequestBuilder<DueWorker>()
+                    .setInputData(data)
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    .build()
+            WorkManager.getInstance(ctx).enqueue(request)
+        } finally {
+            if (!asyncDelegated) {
+                releaseWakeLock(wl)
             }
-            return
         }
-        if (i.action == "deliver") {
-            val pending = goAsync()
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                try {
-                    Alerts.handle(
-                        ctx.applicationContext as TaskApp,
-                        i.getLongExtra("id", -1),
-                        i.getLongExtra("due", 0),
-                        "deliver",
-                    )
-                } finally {
-                    pending.finish()
-                }
-            }
-            return
-        }
-        val data =
-            workDataOf(
-                "id" to i.getLongExtra("id", -1),
-                "due" to i.getLongExtra("due", 0),
-                "action" to i.action,
-            )
-        val request =
-            OneTimeWorkRequestBuilder<DueWorker>()
-                .setInputData(data)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .build()
-        WorkManager.getInstance(ctx).enqueue(request)
     }
 }
 

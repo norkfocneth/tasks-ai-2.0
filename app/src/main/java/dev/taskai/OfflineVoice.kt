@@ -119,6 +119,8 @@ internal object OfflineVoice {
                 connection.instanceFollowRedirects = true
                 connection.connectTimeout = 20_000
                 connection.readTimeout = 25_000
+                val code = connection.responseCode
+                check(code in 200..299) { "Download failed (HTTP $code)." }
                 val digest = MessageDigest.getInstance(if (model.useSha256) "SHA-256" else "SHA-1")
                 var total = 0L
                 val expectedSize = connection.contentLengthLong

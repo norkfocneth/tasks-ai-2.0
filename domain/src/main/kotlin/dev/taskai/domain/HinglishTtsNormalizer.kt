@@ -11,8 +11,9 @@ import java.util.Locale
  */
 object HinglishTtsNormalizer {
     private val markdownToken = Regex("""[*_`~#]+""")
+    private val markdownLink = Regex("""\[([^\]\n]+)\]\([^)\n]+\)""")
     private val multiSpace = Regex("""\s+""")
-    private val clauseBreak = Regex("""(?<=[।.!?;\n])\s+""")
+    private val clauseBreak = Regex("""(?<=[।.!?])\s+|\n+""")
 
     // Romanized Hindi vocabulary mapped to crisp Devanagari for espeak-ng / Android hi-IN voices.
     // Intentionally excludes ambiguous short English words that also appear as Hinglish homographs
@@ -228,7 +229,13 @@ object HinglishTtsNormalizer {
         "kam" to "कम",
         "mehnat" to "मेहनत",
         "yaad" to "याद",
+        "bhul" to "भूल",
         "bhool" to "भूल",
+        "jau" to "जाऊँ",
+        "jaau" to "जाऊँ",
+        "rha" to "रहा",
+        "krna" to "करना",
+        "bje" to "बजे",
         "galat" to "गलत",
         "sahi" to "सही",
         "matlab" to "मतलब",
@@ -403,21 +410,98 @@ object HinglishTtsNormalizer {
     fun shouldUseHindiVoice(text: String): Boolean =
         hasDevanagari(text) || HinglishNormalizer.detectLanguage(text) in setOf("hi", "hinglish")
 
+    private fun isEmojiOrPictographCodePoint(cp: Int): Boolean =
+        cp in 0x1F300..0x1FAFF ||
+            cp in 0x2600..0x27BF ||
+            cp == 0xFE0F ||
+            cp == 0xFE0E ||
+            cp == 0x200D
+
+    private fun stripEmojisAndPictographs(text: String): String {
+        var hasEmoji = false
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            if (isEmojiOrPictographCodePoint(cp)) {
+                hasEmoji = true
+                break
+            }
+            i += Character.charCount(cp)
+        }
+        if (!hasEmoji) return text
+
+        val sb = StringBuilder(text.length)
+        i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val count = Character.charCount(cp)
+            if (isEmojiOrPictographCodePoint(cp)) {
+                if (cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF) {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] != ' ' && sb[sb.length - 1] != '\n') {
+                        sb.append(' ')
+                    }
+                }
+            } else {
+                sb.appendCodePoint(cp)
+            }
+            i += count
+        }
+        return sb.toString()
+    }
+
     fun sanitizeForSpeech(raw: String): String {
-        return raw
-            .replace(markdownToken, "")
-            .replace("•", ". ")
+        if (raw.isBlank()) return ""
+        var s = stripEmojisAndPictographs(raw.replace("\r\n", "\n").replace('\r', '\n'))
+            .replace(Regex("""[ \t]+\n"""), "\n")
+        // Unwrap markdown links [label](url) -> label before bracket-tag replacement
+        s = s.replace(markdownLink, "$1")
+        // Convert ~ before numbers (e.g. "~ 7 PM") into spoken "around" before stripping ~~strikethrough~~
+        s = s.replace("~~", "")
+        s = s.replace(Regex("""~(?=\s*\d)"""), "around ")
+        // Strip markdown heading/blockquote/bullet prefixes on line starts
+        s = s.replace(Regex("""(?m)^\s{0,3}(?:#{1,6}|>+)\s*"""), "")
+        s = s.replace(Regex("""(?m)^\s*[-*•·]\s+"""), "")
+        // Strip remaining markdown formatting tokens
+        s = s.replace(markdownToken, "")
+        // Convert visual separators, pipes, arrows, and dashes into natural spoken pauses
+        s = s.replace("•", ". ")
             .replace("·", ", ")
+            .replace("|", ", ")
             .replace("—", ", ")
             .replace("–", ", ")
             .replace("→", ", ")
-            .replace(Regex("""\bmin\b""", RegexOption.IGNORE_CASE), "minutes")
-            .replace(Regex("""\bmins\b""", RegexOption.IGNORE_CASE), "minutes")
+            .replace("↔", ", ")
+            .replace("=>", ", ")
+            .replace("->", ", ")
+            .replace(Regex("""\s+-{1,2}\s+"""), ", ")
+            .replace("--", ", ")
+        // Expand common time/estimate abbreviations naturally
+        s = s.replace(Regex("""\b1\s*min\b""", RegexOption.IGNORE_CASE), "1 minute")
+            .replace(Regex("""\bmins?\b""", RegexOption.IGNORE_CASE), "minutes")
             .replace(Regex("""\bhr\b""", RegexOption.IGNORE_CASE), "hour")
             .replace(Regex("""\bhrs\b""", RegexOption.IGNORE_CASE), "hours")
-            .replace(Regex("""\[([^\]\n]{1,32})\]"""), "$1:")
+            .replace(Regex("""\bapprox\.?(?=\s|$|[,.;:!?])""", RegexOption.IGNORE_CASE), "approximately")
+            .replace(Regex("""\be\.g\.""", RegexOption.IGNORE_CASE), "for example")
+            .replace(Regex("""\bi\.e\.""", RegexOption.IGNORE_CASE), "that is")
+        // Convert bracketed tags like [Exam] into "Exam:"
+        s = s.replace(Regex("""\[([^\]\n]{1,32})\]"""), "$1:")
+        // Ensure newline-separated lines without trailing punctuation form clean sentences
+        s = s.replace(Regex("""(?<=[^\s।.!?,;:\n])\n+"""), ". ")
+            .replace(Regex("""\n+"""), " ")
+        // Collapse double or conflicting punctuation without altering decimal numbers or HH:MM times
+        s = s.replace(Regex("""\s+([,.;:!?।])"""), "$1")
+            .replace(Regex("""[,;:]+\s*([।.!?])"""), "$1")
+            .replace(Regex("""([।.!?])\s*[,;:]+"""), "$1")
+            .replace(Regex("""([,;:])(?:\s*\1)+"""), "$1")
+            .replace(Regex("""([।!?])(?:\s*\1)+"""), "$1")
+            .replace(Regex("""\.\s*\.+"""), ".")
+            .replace(Regex("""([,;!।?])(?=[\p{L}\p{N}])"""), "$1 ")
+            .replace(Regex("""(?<!\d)\.(?=[\p{L}])"""), ". ")
             .replace(multiSpace, " ")
             .trim()
+            .trimStart(',', ';', ':', '.', ' ')
+            .trimEnd(',', ';', ':', ' ')
+        return s
     }
 
     /**
@@ -494,8 +578,8 @@ object HinglishTtsNormalizer {
         return out.toString()
     }
 
-    /** Splits reply text into natural spoken clauses bounded by [maxChars] for snappy first-audio latency. */
-    fun splitSpeechChunks(raw: String, maxChars: Int = 180): List<String> {
+    /** Splits reply text into natural spoken clauses bounded by [maxChars] for calm TTS phrasing. */
+    fun splitSpeechChunks(raw: String, maxChars: Int = 135): List<String> {
         val clean = sanitizeForSpeech(raw)
         if (clean.isEmpty()) return emptyList()
         val rawSentences = clean.split(clauseBreak).map { it.trim() }.filter { it.isNotEmpty() }
@@ -507,11 +591,26 @@ object HinglishTtsNormalizer {
             }
             var remaining = sentence
             while (remaining.length > maxChars) {
-                var cut = remaining.lastIndexOf(',', maxChars)
-                if (cut < maxChars / 3) cut = remaining.lastIndexOf(' ', maxChars)
+                val limit = minOf(maxChars, remaining.length - 1)
+                var cut = -1
+                for (idx in limit downTo maxOf(1, maxChars / 3)) {
+                    val c = remaining[idx]
+                    if (c == ',' || c == ';') {
+                        cut = idx
+                        break
+                    }
+                    if (c == ':' && idx > 0 && idx + 1 < remaining.length &&
+                        !(remaining[idx - 1].isDigit() && remaining[idx + 1].isDigit())
+                    ) {
+                        cut = idx
+                        break
+                    }
+                }
+                if (cut < maxChars / 3) cut = remaining.lastIndexOf(' ', limit)
                 if (cut <= 0) cut = maxChars
-                out.add(remaining.substring(0, cut).trim().trimEnd(','))
-                remaining = remaining.substring(cut).trim().trimStart(',').trim()
+                val piece = remaining.substring(0, cut).trim().trimEnd(',', ';', ':').trim()
+                if (piece.isNotEmpty()) out.add(piece)
+                remaining = remaining.substring(cut).trim().trimStart(',', ';', ':').trim()
             }
             if (remaining.isNotEmpty()) out.add(remaining)
         }

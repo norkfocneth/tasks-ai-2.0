@@ -100,6 +100,18 @@ class LocalBrainIntegrationTest {
         val stressTurn = brain.processChat("bahut tension ho rahi hai kal exam hai", LocalStyle(), emptyList(), emptyList(), now)
         assertEquals("STRESSED_ANXIOUS", stressTurn.detectedMood)
         assertFalse(LocalLlmEngine.DEFAULT_SHA256.isBlank())
+        assertEquals("397 MB", LocalLlmEngine.SIZE_LABEL)
         assertEquals(false, LocalLlmEngine.isDownloaded(ctx))
+        assertEquals(LocalLlmEngine.DEFAULT_MODEL_ID, LocalLlmEngine.selectedModelId(ctx))
+        assertEquals("Qwen3 0.6B", LocalLlmEngine.activeLlmLabel(ctx))
+
+        // 10. Verify stale "Focus complete" episode purge & non-thinking prompt/sanitization
+        rag.learnEpisode("Focus complete · 25 min", "Episode", listOf("focus"), now.toInstant().toEpochMilli())
+        assertTrue(rag.episodeTexts().any { it.contains("Focus complete") })
+        assertEquals(1, rag.removeEpisodeMatching("Focus complete"))
+        assertFalse(rag.episodeTexts().any { it.contains("Focus complete") })
+        assertEquals("kal kya plan hai? /no_think", LocalLlmEngine.prepareNativeUserMessage("kal kya plan hai?", true))
+        assertEquals("kal kya plan hai?", LocalLlmEngine.prepareNativeUserMessage("kal kya plan hai?", false))
+        assertEquals("Kal 10 baje OS exam hai.", LocalLlmEngine.sanitizeLlmOutput("<think>hmm</think>\nKal 10 baje OS exam hai.<end_of_turn>"))
     }
 }

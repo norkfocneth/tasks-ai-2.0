@@ -49,4 +49,29 @@ class DeadlinesTest {
         assertEquals(14, idiomZdt.hour)
         assertEquals(15, idiomZdt.minute)
     }
+
+    @Test fun parsesHinglishForgetPreventionAndSpeechTyposCleanly() {
+        val os1 = requireNotNull(Deadlines.parse("kal me karna bhul naa rha 10 baje ki kal Mera paper os exam hai", null, now))
+        assertEquals("Exam", os1.kind)
+        assertEquals("OS Exam", os1.title)
+        val os1Zdt = Instant.ofEpochMilli(os1.due!!).atZone(now.zone)
+        assertEquals(now.toLocalDate().plusDays(1), os1Zdt.toLocalDate())
+        assertEquals(10, os1Zdt.hour)
+        assertEquals(0, os1Zdt.minute)
+
+        val os2 = requireNotNull(Deadlines.parse("kal subah 10 baje bhul na jau ki OS paper hai", null, now))
+        assertEquals("Exam", os2.kind)
+        assertEquals("OS Exam", os2.title)
+
+        val assign = requireNotNull(Deadlines.parse("kal 9 baje assignment submit karna bhool na jaaun", null, now))
+        assertEquals("Assignment", assign.kind)
+        assertEquals("Submit Assignment", assign.title)
+        val assignZdt = Instant.ofEpochMilli(assign.due!!).atZone(now.zone)
+        assertEquals(now.toLocalDate().plusDays(1), assignZdt.toLocalDate())
+        assertEquals(9, assignZdt.hour)
+
+        val typo = requireNotNull(Deadlines.parse("kal 10 bje OS exm hai", null, now))
+        assertEquals("Exam", typo.kind)
+        assertEquals("OS Exam", typo.title)
+    }
 }

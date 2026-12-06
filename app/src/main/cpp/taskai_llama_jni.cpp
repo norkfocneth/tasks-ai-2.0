@@ -25,11 +25,13 @@ namespace {
 constexpr int kContextSize = 2048;
 constexpr int kBatchSize = 256;
 
-constexpr std::array<std::string_view, 4> kStopTokens = {
+constexpr std::array<std::string_view, 6> kStopTokens = {
     "<|im_end|>",
     "<|endoftext|>",
     "<|im_start|>",
     "<|eot_id|>",
+    "<end_of_turn>",
+    "<start_of_turn>",
 };
 
 std::mutex g_mutex;
@@ -284,9 +286,23 @@ std::string format_chat_prompt(const std::vector<common_chat_msg> & msgs, bool a
         common_chat_templates_inputs inputs;
         inputs.messages = msgs;
         inputs.add_generation_prompt = add_gen_prompt;
-        inputs.use_jinja = false;
-        auto chat_params = common_chat_templates_apply(g_chat_templates.get(), inputs);
-        prompt = chat_params.prompt.str();
+        inputs.use_jinja = true;
+        inputs.enable_thinking = false;
+        try {
+            auto chat_params = common_chat_templates_apply(g_chat_templates.get(), inputs);
+            prompt = chat_params.prompt.str();
+        } catch (...) {
+            prompt.clear();
+        }
+        if (prompt.empty()) {
+            inputs.use_jinja = false;
+            try {
+                auto chat_params = common_chat_templates_apply(g_chat_templates.get(), inputs);
+                prompt = chat_params.prompt.str();
+            } catch (...) {
+                prompt.clear();
+            }
+        }
     }
     if (prompt.empty()) {
         prompt = build_fallback_chatml(msgs, add_gen_prompt);
@@ -490,8 +506,11 @@ bool run_generation_locked(
             if (stop_pos > 0) {
                 on_emit(pending.substr(0, stop_pos));
             }
-        } else if (pending.rfind("<|", 0) != 0) {
-            on_emit(pending);
+        } else {
+            const size_t hold = partial_stop_suffix_len(pending);
+            if (hold < pending.size()) {
+                on_emit(pending.substr(0, pending.size() - hold));
+            }
         }
     }
 
@@ -520,14 +539,16 @@ Java_dev_taskai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring jmodel_pat
         return JNI_FALSE;
     }
 
-    const int online = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
-    const int threads = std::clamp(static_cast<int>(jthreads), 2, std::max(2, std::min(4, online)));
+    const int online = std::max(1, static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN)));
+    const int n_threads = std::clamp(static_cast<int>(jthreads), 2, std::max(2, std::min(4, online)));
+    const int n_threads_batch = std::clamp(online - 1, 2, 6);
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = kContextSize;
     cparams.n_batch = kBatchSize;
     cparams.n_ubatch = kBatchSize;
-    cparams.n_threads = threads;
-    cparams.n_threads_batch = threads;
+    cparams.n_threads = n_threads;
+    cparams.n_threads_batch = n_threads_batch;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
     g_context = llama_init_from_model(g_model, cparams);
     if (!g_context) {
@@ -540,15 +561,17 @@ Java_dev_taskai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring jmodel_pat
     common_params_sampling sparams;
     sparams.temp = 0.65f;
     sparams.top_p = 0.90f;
-    sparams.top_k = 40;
+    sparams.top_k = 30;
+    sparams.min_p = 0.05f;
     sparams.penalty_repeat = 1.12f;
+    sparams.penalty_last_n = 64;
     g_sampler = common_sampler_init(g_model, sparams);
     if (!g_sampler) {
         LOGE("Failed to create sampler");
         release_unlocked();
         return JNI_FALSE;
     }
-    LOGI("Loaded Qwen/TaskAI GGUF with %d threads", threads);
+    LOGI("Loaded Qwen/TaskAI GGUF with %d decode / %d batch threads", n_threads, n_threads_batch);
     return JNI_TRUE;
 }
 

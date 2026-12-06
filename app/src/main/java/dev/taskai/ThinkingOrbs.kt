@@ -24,7 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 enum class OrbStyle { Working, Searching, Solving, Listening, Connecting, Weaving, Composing, Breathing, Shaping }
-val CurrentOrbStyle = compositionLocalOf { OrbStyle.Working }
+val CurrentOrbStyle = compositionLocalOf { OrbStyle.Listening }
 private const val FRAME_COUNT = 132
 private const val PERIOD = 120
 private const val BLEND = FRAME_COUNT - PERIOD

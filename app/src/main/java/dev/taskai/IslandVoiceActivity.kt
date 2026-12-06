@@ -310,6 +310,7 @@ private fun LocalLlmStudioCard() {
     var progress by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf("") }
     val nativeReady = remember { LlamaBridge.isAvailable() }
+    val activeLlmLabel = LocalLlmEngine.activeLlmLabel(context)
 
     val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -329,7 +330,7 @@ private fun LocalLlmStudioCard() {
     Glass(Modifier.fillMaxWidth()) {
         Text("Tier-2 Offline Generative LLM (llama.cpp)", fontWeight = FontWeight.SemiBold)
         Text(
-            "Runs Qwen2.5-0.5B-Instruct Q4 (or your custom fine-tuned Hinglish GGUF) 100% locally via ARM64 NDK for open-ended human conversations.",
+            "Runs Qwen3 0.6B (or optional Gemma 3 1B / custom Hinglish GGUF) 100% locally via ARM64 NDK for open-ended human conversations.",
             style = MaterialTheme.typography.bodySmall,
             color = ink.copy(.76f),
         )
@@ -337,8 +338,7 @@ private fun LocalLlmStudioCard() {
             Text(
                 when {
                     !nativeReady -> "Native engine initializing on ARM64"
-                    customImported -> "Active: Custom Fine-Tuned Hinglish GGUF"
-                    downloaded -> "Active: Qwen2.5-0.5B-Instruct (${LocalLlmEngine.SIZE_LABEL})"
+                    downloaded -> "Active: $activeLlmLabel (${LocalLlmEngine.SIZE_LABEL})"
                     else -> "Optional download · ${LocalLlmEngine.SIZE_LABEL}"
                 },
                 Modifier.weight(1f),
@@ -365,7 +365,7 @@ private fun LocalLlmStudioCard() {
                                     downloaded = true
                                     LocalLlmEngine.setEnabled(context, true)
                                     enabled = true
-                                    status = "Qwen2.5-0.5B Q4 ready offline!"
+                                    status = "${LocalLlmEngine.activeLlmLabel(context)} ready offline!"
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
@@ -382,7 +382,7 @@ private fun LocalLlmStudioCard() {
                     Text(
                         when {
                             downloading -> "Downloading $progress%…"
-                            !downloaded -> "Download Qwen 0.5B (${LocalLlmEngine.SIZE_LABEL})"
+                            !downloaded -> "Download Qwen3 0.6B (${LocalLlmEngine.SIZE_LABEL})"
                             else -> "Import Hinglish GGUF"
                         }
                     )
@@ -421,7 +421,6 @@ private fun IslandVoicePicker() {
     var menu by remember { mutableStateOf(false) }
 
     val choices by produceState(emptyList<android.speech.tts.Voice>(), speech) { value = speech.choices() }
-    LaunchedEffect(Unit) { VoicePackManager.clearLegacyVoicePacks(context.applicationContext) }
     DisposableEffect(speech) { onDispose { speech.close() } }
 
     Glass(Modifier.fillMaxWidth()) {

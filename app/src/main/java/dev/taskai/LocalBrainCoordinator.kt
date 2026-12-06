@@ -75,13 +75,24 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
 
             val behavior = BehaviorPatternEngine()
             val dialogue = DialogueState()
-            loadEncryptedState(classifier, rag, behavior, dialogue)
+            val metrics = PersonalMetricGraph()
+            val habitPredictor = HabitSequencePredictor()
+            val bandit = ContextualBanditEngine()
+            runCatching {
+                app.assets.open("ai/rl_prior.json").bufferedReader().use {
+                    bandit.loadPriorJson(it.readText())
+                }
+            }
+            loadEncryptedState(classifier, rag, behavior, dialogue, metrics, habitPredictor, bandit)
             val created = OfflineBrain(
                 classifier = classifier,
                 rag = rag,
                 behavior = behavior,
                 moodClassifier = moodClassifier,
                 dialogue = dialogue,
+                metrics = metrics,
+                habitPredictor = habitPredictor,
+                bandit = bandit,
             )
             brain = created
             created
@@ -147,7 +158,9 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
         now: ZonedDateTime = ZonedDateTime.now(),
     ): OfflineBrain.BrainResponse {
         val b = ensureReady()
-        val liveItems = entries.map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
+        val liveItems = entries
+            .filter { !it.text.contains("Focus complete", ignoreCase = true) }
+            .map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
         var response = withContext(Dispatchers.Default) {
             b.processChat(query, style, liveItems, appLabels, now)
         }
@@ -191,7 +204,9 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
         now: ZonedDateTime = ZonedDateTime.now(),
     ): StreamedBrainSession {
         val b = ensureReady()
-        val liveItems = entries.map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
+        val liveItems = entries
+            .filter { !it.text.contains("Focus complete", ignoreCase = true) }
+            .map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
         val response = withContext(Dispatchers.Default) {
             b.processChat(query, style, liveItems, appLabels, now)
         }
@@ -245,7 +260,9 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
         now: ZonedDateTime = ZonedDateTime.now(),
     ): String? {
         val b = ensureReady()
-        val liveItems = entries.map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
+        val liveItems = entries
+            .filter { !it.text.contains("Focus complete", ignoreCase = true) }
+            .map { OfflineBrain.LiveItem(it.id, it.kind, it.text, it.due, it.done) }
         val greeting = withContext(Dispatchers.Default) {
             b.buildProactiveCheckIn(liveItems, style, now, respectOncePerDay = true)
         }
@@ -261,13 +278,25 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
 
     suspend fun recordItemCompleted(id: Long, kind: String, title: String, due: Long?, skipped: Boolean) {
         val b = ensureReady()
-        b.behavior.recordItemCompleted(id, kind, title, due, System.currentTimeMillis(), skipped = skipped)
+        val nowMs = System.currentTimeMillis()
+        b.behavior.recordItemCompleted(id, kind, title, due, nowMs, skipped = skipped)
+        b.bandit.recordReward(if (skipped) -0.6 else 1.0, if (skipped) "item_skipped" else "item_completed")
+        b.habitPredictor.observeTurn(if (skipped) "SKIP_ITEM" else "COMPLETE_ITEM", title, nowMs)
         persistState(b)
     }
 
     suspend fun recordItemSnoozed(kind: String) {
         val b = ensureReady()
-        b.behavior.recordItemSnoozed(kind, System.currentTimeMillis())
+        val nowMs = System.currentTimeMillis()
+        b.behavior.recordItemSnoozed(kind, nowMs)
+        b.bandit.recordReward(-0.6, "item_snoozed")
+        b.habitPredictor.observeTurn("SNOOZE_ITEM", kind, nowMs)
+        persistState(b)
+    }
+
+    suspend fun recordVoiceInterrupt() {
+        val b = ensureReady()
+        b.bandit.recordReward(-0.6, "voice_barge_in")
         persistState(b)
     }
 
@@ -303,10 +332,20 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
     }
 
     private fun buildPersonalContextInternal(query: String, b: OfflineBrain, entries: List<Entry>): String {
-        val live = entries.filter { it.kind != "You" && it.kind != "Assistant" }
-            .takeLast(40).map { Triple("${it.kind}:${it.id}", it.text, it.due) }
+        val live = entries
+            .filter {
+                it.kind != "You" &&
+                    it.kind != "Assistant" &&
+                    !it.text.contains("Focus complete", ignoreCase = true)
+            }
+            .takeLast(40)
+            .map { Triple("${it.kind}:${it.id}", it.text, it.due) }
         val hits = b.rag.retrieve(query, live, System.currentTimeMillis(), topK = 4)
-            .filter { it.source != "kb" && it.score >= 0.22 }
+            .filter {
+                it.source != "kb" &&
+                    it.score >= 0.22 &&
+                    !it.text.contains("Focus complete", ignoreCase = true)
+            }
         val (chrono, peaks) = b.behavior.chronotypeSummary()
         val memStr = hits.joinToString(" • ") { it.text.take(120) }
         return "User pattern: $chrono (peak hours ${peaks.joinToString(",")}). $memStr".trim()
@@ -376,6 +415,9 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
                     .put("behavior", b.behavior.toJson())
                     .put("rag", b.rag.exportStateJson())
                     .put("dialogue", b.dialogue.exportJson())
+                    .put("metrics", b.metrics.toJson())
+                    .put("predictor", b.habitPredictor.toJson())
+                    .put("bandit", b.bandit.toJson())
                     .put("classifier", b.classifier?.exportOnlineStateJson() ?: "{}")
                     .put("slots", JSONObject().apply { slotToRowId.forEach { (k, v) -> put(k, v) } })
                 val sealed = app.vault.seal(obj.toString())
@@ -389,6 +431,9 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
         rag: HybridRagEngine,
         behavior: BehaviorPatternEngine,
         dialogue: DialogueState,
+        metrics: PersonalMetricGraph,
+        habitPredictor: HabitSequencePredictor,
+        bandit: ContextualBanditEngine,
     ) {
         if (!stateFile.isFile) return
         runCatching {
@@ -396,8 +441,15 @@ internal class LocalBrainCoordinator(private val app: TaskApp) {
             val obj = JSONObject(plain)
             behavior.loadJson(obj.optString("behavior"))
             rag.importStateJson(obj.optString("rag"))
+            rag.removeEpisodeMatching("Focus complete")
             val dlgJson = obj.optString("dialogue")
             if (dlgJson.isNotBlank()) dialogue.importJson(dlgJson)
+            val metricsJson = obj.optString("metrics")
+            if (metricsJson.isNotBlank()) metrics.loadJson(metricsJson)
+            val predJson = obj.optString("predictor")
+            if (predJson.isNotBlank()) habitPredictor.loadJson(predJson)
+            val banditJson = obj.optString("bandit")
+            if (banditJson.isNotBlank()) bandit.loadStateJson(banditJson)
             val clfJson = obj.optString("classifier")
             if (clfJson.isNotBlank() && classifier != null) {
                 classifier.importOnlineStateJson(clfJson)

@@ -3,3 +3,24 @@
 -keep class dev.ffmpegkit.whisper.** { *; }
 -dontwarn dev.ffmpegkit.whisper.**
 -keep class dev.taskai.LlamaBridge** { *; }
+-keepattributes JavascriptInterface
+-keep class dev.taskai.TaskAiBridge { *; }
+-keepclassmembers class dev.taskai.TaskAiBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep interface dev.taskai.BridgeHostCallbacks { *; }
+-keep class dev.taskai.TaskWebBridge { *; }
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.dec.**
+-dontwarn org.apache.commons.compress.compressors.lz4.**
+-dontwarn org.apache.commons.compress.compressors.snappy.**
+-dontwarn org.apache.commons.compress.compressors.pack200.**
+-dontwarn org.apache.commons.compress.archivers.sevenz.**
+-dontwarn org.objectweb.asm.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.annotation.**

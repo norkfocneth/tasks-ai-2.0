@@ -65,4 +65,9 @@ internal object GuardianManager {
         prefs(context).edit().putInt(KEY_STATS_LOCKED, next).apply()
         _stats.value = _stats.value.copy(capturesLocked = next)
     }
+
+    internal fun resetForTests() {
+        hydrated = false
+        _stats.value = GuardianStats()
+    }
 }

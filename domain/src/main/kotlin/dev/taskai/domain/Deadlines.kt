@@ -20,9 +20,9 @@ object Deadlines {
     private val pmPeriods = setOf("pm", "dophar", "dopahar", "afternoon", "shaam", "sham", "evening", "raat", "night", "दोपहर", "शाम", "रात")
 
     fun kind(s: String): String? = when {
-        Regex("hackathon|registration|हैकाथॉन", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Hackathon"
-        Regex("assignment|submission|असाइनमेंट", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Assignment"
-        Regex("exam|paper|datesheet|परीक्षा|एग्जाम|एग्ज़ाम", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Exam"
+        Regex("""hackathon|hackthon|hackaton|registration|हैकाथॉन""", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Hackathon"
+        Regex("""assignment|assgn|assgnmnt|asignmnt|submission|असाइनमेंट""", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Assignment"
+        Regex("""exam|\bexm\b|paper|\bpapr\b|datesheet|परीक्षा|एग्जाम|एग्ज़ाम""", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "Exam"
         else -> null
     }
 
@@ -36,6 +36,12 @@ object Deadlines {
             .replace("दिन बाद", "din baad")
             .replace("महीने बाद", "months later")
         val normalized = HinglishNormalizer.normalizeTimeIdioms(digitFixed)
+            .replace(Regex("""(?i)\bexm\b"""), "exam")
+            .replace(Regex("""(?i)\bpapr\b"""), "paper")
+            .replace(Regex("""(?i)\bsubh\b"""), "subah")
+            .replace(Regex("""(?i)\bsham\b"""), "shaam")
+            .replace(Regex("""(?i)\b(?:assgn|assgnmnt|asignmnt)\b"""), "assignment")
+            .replace(Regex("""(?i)\b(?:hackthon|hackaton)\b"""), "hackathon")
         val kind = kind(normalized) ?: fallback ?: return null
         val parts = normalized.split('|', limit = 2)
         val head = parts.first()
@@ -135,6 +141,16 @@ object Deadlines {
         val at = date.atTime(resolvedHour, resolvedMin).atZone(now.zone)
         require(at > now)
         var title = head
+        val kiMatch = Regex("""(?i)^(.+?)\b(?:ki|that)\s+(.+)$""").matchEntire(head)
+        if (kiMatch != null) {
+            val preKi = kiMatch.groupValues[1]
+            val postKi = kiMatch.groupValues[2]
+            if (Regex("""(?i)\b(?:bhul|bhool|karna|krna|rha|raha|rahi|jau|jaaun|jaau|yaad|remind)\b""").containsMatchIn(preKi) &&
+                postKi.isNotBlank()
+            ) {
+                title = postKi
+            }
+        }
         if (matchedClock != null) {
             val tv = matchedClock.value.trim()
             title = title.replace(
@@ -147,14 +163,23 @@ object Deadlines {
             " ",
         )
         title = title
+            .replace(Regex("""(?i)\b(?:kal|aaj|parso|tomorrow|today)\b"""), " ")
+            .replace(Regex("""(?i)\b(?:bhul|bhool|na|naa|rha|raha|rahi|jau|jaaun|jaau|karna|krna|kar|me|mein|main|mera|meri|mere|miss|yaad|rakhna|dila|dilana|dilaun|remind|reminder)\b"""), " ")
             .replace(Regex("""(?i)\baway\b"""), " ")
             .replace(Regex("""(?i)\b(?:hai|hoga)\b(?=\s|$)"""), " ")
-            .replace(Regex("""(?i)^\s*(?:due|in|by|at|on|baad|later|ko)\b"""), " ")
-            .replace(Regex("""(?i)\b(?:due|in|by|at|on|baad|later|ko)\s*$"""), " ")
+            .replace(Regex("""(?i)^\s*(?:due|in|by|at|on|baad|later|ko|ka|ki|ke)\b"""), " ")
+            .replace(Regex("""(?i)\b(?:due|in|by|at|on|baad|later|ko|ka|ki|ke)\s*$"""), " ")
             .replace(Regex("""\s{2,}"""), " ")
             .trim(' ', '-', ':', ',')
             .trim()
-            .ifBlank { kind }
+        if (kind == "Exam") {
+            val withoutPaper = title.replace(Regex("""(?i)\b(?:paper|datesheet)\b"""), " ").replace(Regex("""\s{2,}"""), " ").trim()
+            if (withoutPaper.isNotBlank()) title = withoutPaper
+        }
+        if (kind == "Assignment" && title.equals("assignment submit", ignoreCase = true)) {
+            title = "Submit Assignment"
+        }
+        title = formatDeadlineTitle(title, kind).ifBlank { kind }
         Plan(kind, (title + (parts.getOrNull(1)?.let { "\n" + it.trim() } ?: "")).trim(), at.toInstant().toEpochMilli())
     }.getOrNull()
 
@@ -167,6 +192,34 @@ object Deadlines {
     fun countdown(due: Long, today: LocalDate = LocalDate.now()): String {
         val days = ChronoUnit.DAYS.between(today, Instant.ofEpochMilli(due).atZone(ZoneId.systemDefault()).toLocalDate())
         return when { days < 0 -> "${-days} din overdue"; days == 0L -> "Aaj"; days == 1L -> "Kal"; else -> "$days din" }
+    }
+
+    private fun formatDeadlineTitle(raw: String, kind: String): String {
+        if (raw.isBlank()) return ""
+        val acronyms = setOf("os", "dbms", "cn", "dsa", "oops", "oop", "toc", "coa", "ai", "ml", "dl", "sql", "gate", "jee", "neet", "upsc", "cat", "gre")
+        val stopLower = setOf("my", "at", "in", "on", "near", "the", "a", "an", "and", "or", "for", "of", "to")
+        val words = raw.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        val normalizedWords = words.mapIndexed { idx, w ->
+            val low = w.lowercase(Locale.ROOT)
+            when {
+                low in acronyms -> low.uppercase(Locale.ROOT)
+                low == "exam" -> "Exam"
+                low == "assignment" -> "Assignment"
+                low == "hackathon" -> "Hackathon"
+                idx == 0 && low !in stopLower -> w.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                else -> w
+            }
+        }
+        var res = normalizedWords.joinToString(" ").trim()
+        if (kind == "Exam" && !Regex("""(?i)\b(?:exam|test|viva|quiz)\b""").containsMatchIn(res)) {
+            val venueIdx = Regex("""(?i)\s+(?:at|in|near)\s+""").find(res)?.range?.first
+            res = if (venueIdx != null) {
+                res.substring(0, venueIdx).trim() + " Exam " + res.substring(venueIdx).trim()
+            } else {
+                "$res Exam"
+            }
+        }
+        return res.trim()
     }
 
     private fun parseWeekday(token: String): DayOfWeek = when (token.lowercase(Locale.ROOT)) {

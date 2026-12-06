@@ -16,10 +16,8 @@ internal object IslandAppearance {
     const val WIDTH_KEY = "pill_width"
     const val NEURAL_VOICE = "island_neural_voice"
     const val AUTO_ALARMS = "auto_voice_alarms"
-    const val ANSWER_CLOUD = "island_gemini_answers"
     const val MAX_OFFSET = 48
     const val SPEAK_REPLY = "speak_island_reply"
-    const val CLOUD_INPUT = "gemini_transcription"
     const val OFFSET_KEY = "vertical_offset"
     const val LIVE_LOOP = "island_live_loop"
     const val BARGE_IN = "island_barge_in"
