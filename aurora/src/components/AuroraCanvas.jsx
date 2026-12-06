@@ -1,11 +1,27 @@
 import React, { useEffect, useRef } from 'react';
 
-const LIGHT_STOPS = ['#38BDF8', '#4285F4', '#8B5CF6', '#EC799A', '#4FD1E8'];
-const DARK_STOPS = ['#1E88E5', '#4285F4', '#7E57C2', '#D96570', '#3CD3DC'];
+const PHASE_PERIOD_MS = 6087;
+const MORPH_HALF_MS = 5174;
+const INTRO_SECONDS = 1.65;
 
-const MAX_STOPS = 5;
-const MAX_LAYERS = 3;
-const INTRO_SECONDS = 2.1;
+const DARK_BASE = [0, 0, 0];
+const DARK_LEFT_A = [0x27 / 255, 0x42 / 255, 0x9a / 255];
+const DARK_LEFT_B = [0x8e / 255, 0x7b / 255, 0x24 / 255];
+const DARK_CROWN_A = [0x35 / 255, 0x59 / 255, 0xc2 / 255];
+const DARK_CROWN_B = [0xff / 255, 0x00 / 255, 0xff / 255];
+const DARK_RIGHT_A = [0x1d / 255, 0x33 / 255, 0x6b / 255];
+const DARK_RIGHT_B = [0x33 / 255, 0x59 / 255, 0x22 / 255];
+
+const LIGHT_BASE_TOP = [0xee / 255, 0xf3 / 255, 0xfa / 255];
+const LIGHT_BASE_BOT = [0xe8 / 255, 0xed / 255, 0xf6 / 255];
+const LIGHT_LEFT_A = [0xf5 / 255, 0xb8 / 255, 0x82 / 255];
+const LIGHT_LEFT_B = [0xf3 / 255, 0xc8 / 255, 0x98 / 255];
+const LIGHT_CROWN_A = [0x76 / 255, 0xa2 / 255, 0xff / 255];
+const LIGHT_CROWN_B = [0xd6 / 255, 0x9e / 255, 0xf0 / 255];
+const LIGHT_RIGHT_A = [0x6e / 255, 0xb8 / 255, 0xf8 / 255];
+const LIGHT_RIGHT_B = [0x82 / 255, 0xcc / 255, 0xe8 / 255];
+
+const fvec = arr => `vec3(${arr.map(n => Number(n).toFixed(5)).join(', ')})`;
 
 const VERTEX = `#version 300 es
 in vec2 aPosition;
@@ -15,83 +31,13 @@ void main() {
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-precision highp int;
 uniform vec2 uResolution;
-uniform float uTime;
+uniform float uPhase;
+uniform float uMorph;
 uniform float uReveal;
-uniform vec3 uStops[${MAX_STOPS}];
-uniform int uStopCount;
-uniform float uAmplitude;
-uniform float uBlend;
-uniform float uHeight;
-uniform float uScale;
-uniform float uGlow;
-uniform float uBrightness;
-uniform int uLayers;
-uniform float uOpacity;
+uniform float uIntensity;
 uniform float uLightMode;
 out vec4 outColor;
-
-vec3 permute(vec3 x) {
-  return mod(((x * 34.0) + 1.0) * x, 289.0);
-}
-
-float snoise(vec2 v) {
-  const vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
-  vec2 i = floor(v + dot(v, C.yy));
-  vec2 x0 = v - i + dot(i, C.xx);
-  vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-  vec4 x12 = x0.xyxy + C.xxzz;
-  x12.xy -= i1;
-  i = mod(i, 289.0);
-  vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
-  vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
-  m = m * m;
-  m = m * m;
-  vec3 x = 2.0 * fract(p * C.www) - 1.0;
-  vec3 h = abs(x) - 0.5;
-  vec3 ox = floor(x + 0.5);
-  vec3 a0 = x - ox;
-  m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
-  vec3 g;
-  g.x = a0.x * x0.x + h.x * x0.y;
-  g.yz = a0.yz * x12.xz + h.yz * x12.yw;
-  return 130.0 * dot(m, g);
-}
-
-float smootherstep(float edge0, float edge1, float x) {
-  float t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-}
-
-vec3 oklabToLinear(vec3 c) {
-  float l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
-  float m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
-  float s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
-  l = l * l * l;
-  m = m * m * m;
-  s = s * s * s;
-  return vec3(
-    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
-  );
-}
-
-vec3 toSrgb(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-}
-
-vec3 ramp(float t) {
-  float x = clamp(t, 0.0, 1.0) * float(uStopCount - 1);
-  int i = int(min(floor(x), float(uStopCount - 2)));
-  float f = x - float(i);
-  f = f * f * (3.0 - 2.0 * f);
-  vec3 lch = mix(uStops[i], uStops[i + 1], f);
-  lch.x = mix(lch.x, min(lch.x, 0.72), uLightMode);
-  return toSrgb(oklabToLinear(vec3(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z))));
-}
 
 float hash(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -99,125 +45,248 @@ float hash(vec2 p) {
   return fract(p.x * p.y);
 }
 
+float stopAlpha(float d, float midStop, float midAlpha) {
+  if (d >= 1.0) return 0.0;
+  float x = clamp(d, 0.0, 1.0);
+  if (x < midStop) {
+    float t = smoothstep(0.0, midStop, x);
+    return mix(1.0, midAlpha, t);
+  }
+  float t = smoothstep(midStop, 1.0, x);
+  return midAlpha * pow(1.0 - t, 1.65);
+}
+
+vec3 screenBlend(vec3 dst, vec3 src, float a) {
+  vec3 eff = src * clamp(a, 0.0, 1.0);
+  return 1.0 - (1.0 - dst) * (1.0 - eff);
+}
+
 void main() {
   vec2 frag = gl_FragCoord.xy;
-  float y = 1.0 - frag.y / uResolution.y;
-  float u = frag.x / uResolution.x;
-  float X = (frag.x - uResolution.x * 0.5) / max(1.0, uResolution.y);
-  float t = uTime;
+  float w = max(1.0, uResolution.x);
+  float h = max(1.0, uResolution.y);
+  float u = frag.x / w;
+  float y = 1.0 - frag.y / h;
+  vec2 px = vec2(frag.x, y * h);
 
-  vec3 glow = vec3(0.0);
-  float cover = 0.0;
-  for (int k = 0; k < ${MAX_LAYERS}; k++) {
-    if (k >= uLayers) break;
-    float layer = float(k);
-    float seed = layer * 13.7;
-    float pace = t * (1.0 - layer * 0.18);
-    float warp = snoise(vec2(X * 0.45 * uScale + pace * 0.02 + seed, pace * 0.05 + seed));
-    float wave = snoise(vec2(X * 0.75 * uScale + warp * 0.35 - pace * 0.03 + seed, pace * 0.07 - seed)) * 0.72
-      + snoise(vec2(X * 1.6 * uScale + warp * 0.5 + pace * 0.04 - seed, pace * 0.1 + seed * 0.5)) * 0.28;
-    float hem = uHeight + layer * 0.07 + wave * 0.15 * uAmplitude;
-    hem = mix(-0.28, hem, uReveal);
+  if (uLightMode < 0.5) {
+    vec3 leftCol = mix(${fvec(DARK_LEFT_A)}, ${fvec(DARK_LEFT_B)}, uMorph);
+    vec3 crownCol = mix(${fvec(DARK_CROWN_A)}, ${fvec(DARK_CROWN_B)}, uMorph);
+    vec3 rightCol = mix(${fvec(DARK_RIGHT_A)}, ${fvec(DARK_RIGHT_B)}, uMorph);
 
-    float soft = (0.04 + uBlend * 0.16) * (1.0 + layer * 0.9);
-    float rise = hem - y;
-    float low = -soft - uGlow * 0.14;
-    float high = 0.26 + soft * 0.6;
-    float body = pow(smootherstep(low, high, rise), 1.5 + uGlow * 0.6);
-    float lobes = 0.86 + 0.14 * snoise(vec2(X * 0.9 * uScale - pace * 0.025 + seed, y * 0.3 + pace * 0.04));
-    float alpha = body * lobes * (layer < 0.5 ? 1.0 : 0.32 / layer);
-    vec3 tint = ramp(u + 0.05 * sin(pace * 0.08 + layer * 2.3) + layer * 0.1 + max(rise, 0.0) * 0.05);
-    glow = 1.0 - (1.0 - glow) * (1.0 - tint * alpha);
-    cover = 1.0 - (1.0 - cover) * (1.0 - alpha);
-  }
+    vec2 crownCenter = vec2(
+      w * (0.50 + 0.08 * sin(uPhase)),
+      h * (0.04 + 0.03 * cos(uPhase * 0.85))
+    );
+    vec2 leftCenter = vec2(
+      w * (0.10 + 0.06 * cos(uPhase + 0.8)),
+      h * (0.14 + 0.04 * sin(uPhase + 1.1))
+    );
+    vec2 rightCenter = vec2(
+      w * (0.90 + 0.06 * sin(uPhase + 2.4)),
+      h * (0.13 + 0.04 * cos(uPhase + 2.0))
+    );
 
-  float fade = smootherstep(0.0, 0.72, uReveal) * uOpacity;
-  float strength = clamp(uBrightness, 0.0, 2.0);
-  glow *= fade * min(strength, 1.0);
-  cover *= fade * min(strength, 1.0);
-  glow = 1.0 - pow(1.0 - glow, vec3(max(strength, 1.0)));
-  float dither = (hash(frag) - 0.5) / 255.0;
+    float dCrown = length(px - crownCenter) / (w * 0.86);
+    float dLeft = length(px - leftCenter) / (w * 0.72);
+    float dRight = length(px - rightCenter) / (w * 0.69);
 
-  if (uLightMode > 0.5) {
-    vec3 tint = cover > 0.0001 ? glow / cover : vec3(0.0);
-    cover *= smootherstep(0.0, 0.25, cover);
-    float alpha = cover * 0.65;
-    outColor = vec4(tint * alpha + dither, clamp(alpha + dither, 0.0, 1.0));
+    float aCrown = stopAlpha(dCrown, 0.45, 0.52 / 0.90) * 0.90;
+    float aLeft = stopAlpha(dLeft, 0.48, 0.45 / 0.85) * 0.85;
+    float aRight = stopAlpha(dRight, 0.48, 0.42 / 0.82) * 0.82;
+
+    vec3 col = vec3(0.0);
+    col = screenBlend(col, crownCol, aCrown * uIntensity);
+    col = screenBlend(col, leftCol, aLeft * uIntensity);
+    col = screenBlend(col, rightCol, aRight * uIntensity);
+
+    // Seamless vertical OLED #000000 melt below y = 35% -> 62% (0.92) -> 75% (1.0)
+    float maskAlpha = 0.0;
+    if (y > 0.35) {
+      if (y < 0.62) {
+        maskAlpha = 0.92 * smoothstep(0.35, 0.62, y);
+      } else {
+        maskAlpha = mix(0.92, 1.0, smoothstep(0.62, 0.75, y));
+      }
+    }
+    col *= (1.0 - maskAlpha) * uReveal;
+    float dither = (hash(frag) - 0.5) / 255.0;
+    outColor = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
     return;
   }
-  outColor = vec4(glow + dither, clamp(cover + dither, 0.0, 1.0));
+
+  // Light Mode: crisp studio silver-pearl canvas with warm apricot-peach & sky-cobalt morphing mist
+  vec3 baseCol = mix(
+    ${fvec(LIGHT_BASE_TOP)},
+    ${fvec(LIGHT_BASE_BOT)},
+    smoothstep(0.0, 1.0, y * 0.85 + u * 0.15)
+  );
+  vec3 lCol = mix(${fvec(LIGHT_LEFT_A)}, ${fvec(LIGHT_LEFT_B)}, uMorph);
+  vec3 cCol = mix(${fvec(LIGHT_CROWN_A)}, ${fvec(LIGHT_CROWN_B)}, uMorph);
+  vec3 rCol = mix(${fvec(LIGHT_RIGHT_A)}, ${fvec(LIGHT_RIGHT_B)}, uMorph);
+
+  vec2 lCenter = vec2(
+    w * (0.20 + 0.07 * cos(uPhase + 0.7)),
+    h * (0.28 + 0.04 * sin(uPhase + 1.0))
+  );
+  vec2 cCenter = vec2(
+    w * (0.54 + 0.08 * sin(uPhase)),
+    h * (0.14 + 0.04 * cos(uPhase * 0.85))
+  );
+  vec2 rCenter = vec2(
+    w * (0.86 + 0.06 * sin(uPhase + 2.2)),
+    h * (0.34 + 0.04 * cos(uPhase + 1.8))
+  );
+
+  float al = stopAlpha(length(px - lCenter) / (w * 0.86), 0.48, 0.50) * 0.60;
+  float ac = stopAlpha(length(px - cCenter) / (w * 0.88), 0.45, 0.48) * 0.56;
+  float ar = stopAlpha(length(px - rCenter) / (w * 0.82), 0.48, 0.46) * 0.54;
+
+  float lightMask = 1.0;
+  if (y > 0.56) {
+    lightMask = 1.0 - 0.86 * smoothstep(0.56, 0.92, y);
+  }
+  float scale = uReveal * uIntensity * lightMask;
+
+  vec3 col = baseCol;
+  col = mix(col, lCol, al * scale);
+  col = mix(col, cCol, ac * scale);
+  col = mix(col, rCol, ar * scale);
+  float dither = (hash(frag) - 0.5) / 255.0;
+  outColor = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
 }`;
 
-const hexToRgb = hex => {
-  const clean = hex.replace('#', '');
-  const n = parseInt(clean, 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => v / 255);
-};
+const lerpVal = (a, b, t) => a + (b - a) * t;
+const lerpRgb = (a, b, t) => [
+  Math.round(lerpVal(a[0], b[0], t) * 255),
+  Math.round(lerpVal(a[1], b[1], t) * 255),
+  Math.round(lerpVal(a[2], b[2], t) * 255),
+];
+const rgba = (rgb, a) => `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a.toFixed(3)})`;
 
-const toOklch = rgb => {
-  const [r, g, b] = rgb.map(c => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
-  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-  const lab = [
-    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
-    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
-    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
-  ];
-  return [lab[0], Math.hypot(lab[1], lab[2]), Math.atan2(lab[2], lab[1])];
-};
+// Smooth ease-in-out ping-pong in [0, 1] matching Compose FastOutSlowIn Reverse repeat
+function computeMorph(elapsedMs) {
+  const half = MORPH_HALF_MS;
+  const cycle = elapsedMs % (half * 2);
+  const linear = cycle <= half ? cycle / half : 2 - cycle / half;
+  return linear * linear * (3 - 2 * linear);
+}
 
-const unwrapHues = stops => {
-  let prev = stops[0]?.[2] ?? 0;
-  return stops.map(stop => {
-    let h = stop[1] > 0.02 ? stop[2] : prev;
-    while (h - prev > Math.PI) h -= Math.PI * 2;
-    while (h - prev < -Math.PI) h += Math.PI * 2;
-    prev = h;
-    return [stop[0], stop[1], h];
-  });
-};
+function drawCanopy2D(ctx, w, h, night, quiet, elapsedMs, reveal) {
+  const phase = ((elapsedMs % PHASE_PERIOD_MS) / PHASE_PERIOD_MS) * Math.PI * 2;
+  const morph = computeMorph(elapsedMs);
+  const intensity = (quiet ? 0.68 : 1.0) * Math.min(1, reveal);
 
-function drawAuroraRibbonFallback(ctx, w, h, night, quiet, t, reveal) {
-  ctx.clearRect(0, 0, w, h);
-  const stops = night ? DARK_STOPS : LIGHT_STOPS;
-  const baseAlpha = (night ? (quiet ? 0.34 : 0.52) : quiet ? 0.26 : 0.40) * Math.min(1, reveal * 1.15);
-  const layers = night ? 3 : 2;
-  const targetHeight = night ? (quiet ? 0.42 : 0.52) : quiet ? 0.38 : 0.48;
+  ctx.save();
+  if (night) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'screen';
 
-  for (let layer = 0; layer < layers; layer++) {
-    const baseDepth = h * targetHeight * (0.68 + layer * 0.18) * reveal;
-    if (baseDepth <= 2) continue;
+    const lobes = [
+      {
+        cx: w * (0.50 + 0.08 * Math.sin(phase)),
+        cy: h * (0.04 + 0.03 * Math.cos(phase * 0.85)),
+        r: w * 0.86,
+        col: lerpRgb(DARK_CROWN_A, DARK_CROWN_B, morph),
+        a0: 0.9 * intensity,
+        aMid: 0.52 * intensity,
+        midStop: 0.45,
+      },
+      {
+        cx: w * (0.10 + 0.06 * Math.cos(phase + 0.8)),
+        cy: h * (0.14 + 0.04 * Math.sin(phase + 1.1)),
+        r: w * 0.72,
+        col: lerpRgb(DARK_LEFT_A, DARK_LEFT_B, morph),
+        a0: 0.85 * intensity,
+        aMid: 0.45 * intensity,
+        midStop: 0.48,
+      },
+      {
+        cx: w * (0.90 + 0.06 * Math.sin(phase + 2.4)),
+        cy: h * (0.13 + 0.04 * Math.cos(phase + 2.0)),
+        r: w * 0.69,
+        col: lerpRgb(DARK_RIGHT_A, DARK_RIGHT_B, morph),
+        a0: 0.82 * intensity,
+        aMid: 0.42 * intensity,
+        midStop: 0.48,
+      },
+    ];
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    const steps = 28;
-    for (let i = 0; i <= steps; i++) {
-      const frac = i / steps;
-      const x = frac * w;
-      const wave =
-        Math.sin(frac * 5.2 + t * (0.48 - layer * 0.08) + layer * 1.9) * (h * 0.055) +
-        Math.cos(frac * 9.5 - t * 0.36 + layer * 2.7) * (h * 0.028);
-      ctx.lineTo(x, Math.max(8, baseDepth + wave));
+    for (const lobe of lobes) {
+      const grad = ctx.createRadialGradient(lobe.cx, lobe.cy, 0, lobe.cx, lobe.cy, lobe.r);
+      grad.addColorStop(0, rgba(lobe.col, lobe.a0));
+      grad.addColorStop(lobe.midStop, rgba(lobe.col, lobe.aMid));
+      grad.addColorStop(0.78, rgba(lobe.col, lobe.aMid * 0.24));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
     }
-    ctx.lineTo(w, 0);
-    ctx.closePath();
 
-    const grad = ctx.createLinearGradient(0, 0, w * 0.9, baseDepth * 1.15);
-    const layerAlpha = baseAlpha * (layer === 0 ? 1 : 0.55 / layer);
-    const toRgba = (hex, a) => {
-      const [r, g, b] = hexToRgb(hex).map(c => Math.round(c * 255));
-      return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
-    };
-    grad.addColorStop(0, toRgba(stops[layer % stops.length], layerAlpha));
-    grad.addColorStop(0.45, toRgba(stops[(layer + 1) % stops.length], layerAlpha * 0.85));
-    grad.addColorStop(0.8, toRgba(stops[(layer + 2) % stops.length], layerAlpha * 0.35));
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.restore();
+    ctx.globalCompositeOperation = 'source-over';
+    const mask = ctx.createLinearGradient(0, 0, 0, h);
+    mask.addColorStop(0, 'rgba(0,0,0,0)');
+    mask.addColorStop(0.35, 'rgba(0,0,0,0)');
+    mask.addColorStop(0.62, 'rgba(0,0,0,0.92)');
+    mask.addColorStop(0.75, 'rgba(0,0,0,1)');
+    mask.addColorStop(1, 'rgba(0,0,0,1)');
+    ctx.fillStyle = mask;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    const bg = ctx.createLinearGradient(0, 0, w * 0.2, h);
+    bg.addColorStop(0, '#eef3fa');
+    bg.addColorStop(1, '#e8edf6');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const lobes = [
+      {
+        cx: w * (0.20 + 0.07 * Math.cos(phase + 0.7)),
+        cy: h * (0.28 + 0.04 * Math.sin(phase + 1.0)),
+        r: w * 0.82,
+        col: lerpRgb(LIGHT_LEFT_A, LIGHT_LEFT_B, morph),
+        a0: 0.52 * intensity,
+        aMid: 0.26 * intensity,
+        midStop: 0.48,
+      },
+      {
+        cx: w * (0.54 + 0.08 * Math.sin(phase)),
+        cy: h * (0.14 + 0.04 * Math.cos(phase * 0.85)),
+        r: w * 0.88,
+        col: lerpRgb(LIGHT_CROWN_A, LIGHT_CROWN_B, morph),
+        a0: 0.48 * intensity,
+        aMid: 0.24 * intensity,
+        midStop: 0.45,
+      },
+      {
+        cx: w * (0.86 + 0.06 * Math.sin(phase + 2.2)),
+        cy: h * (0.34 + 0.04 * Math.cos(phase + 1.8)),
+        r: w * 0.78,
+        col: lerpRgb(LIGHT_RIGHT_A, LIGHT_RIGHT_B, morph),
+        a0: 0.46 * intensity,
+        aMid: 0.22 * intensity,
+        midStop: 0.48,
+      },
+    ];
+
+    for (const lobe of lobes) {
+      const grad = ctx.createRadialGradient(lobe.cx, lobe.cy, 0, lobe.cx, lobe.cy, lobe.r);
+      grad.addColorStop(0, rgba(lobe.col, lobe.a0));
+      grad.addColorStop(lobe.midStop, rgba(lobe.col, lobe.aMid));
+      grad.addColorStop(1, 'rgba(238,242,247,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    const melt = ctx.createLinearGradient(0, 0, 0, h);
+    melt.addColorStop(0, 'rgba(238,243,250,0)');
+    melt.addColorStop(0.50, 'rgba(238,243,250,0)');
+    melt.addColorStop(0.86, 'rgba(232,237,246,0.88)');
+    melt.addColorStop(1, 'rgba(232,237,246,0.96)');
+    ctx.fillStyle = melt;
+    ctx.fillRect(0, 0, w, h);
   }
+  ctx.restore();
 }
 
 export default function AuroraCanvas({ night = false, quiet = false, still = false }) {
@@ -231,7 +300,7 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
     if (!canvas) return undefined;
 
     let raf = 0;
-    let clock = 0;
+    let elapsedMs = still ? 1400 : 0;
     let last = 0;
     let disposed = false;
 
@@ -249,8 +318,7 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
     let gl = null;
     try {
       gl = canvas.getContext('webgl2', {
-        alpha: true,
-        premultipliedAlpha: true,
+        alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
@@ -280,12 +348,14 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
         gl.deleteShader(vs);
         gl.deleteShader(fs);
         if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-          const u = {};
-          const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
-          for (let i = 0; i < count; i++) {
-            const info = gl.getActiveUniform(prog, i);
-            if (info) u[info.name.replace('[0]', '')] = gl.getUniformLocation(prog, info.name);
-          }
+          const u = {
+            uResolution: gl.getUniformLocation(prog, 'uResolution'),
+            uPhase: gl.getUniformLocation(prog, 'uPhase'),
+            uMorph: gl.getUniformLocation(prog, 'uMorph'),
+            uReveal: gl.getUniformLocation(prog, 'uReveal'),
+            uIntensity: gl.getUniformLocation(prog, 'uIntensity'),
+            uLightMode: gl.getUniformLocation(prog, 'uLightMode'),
+          };
           const buf = gl.createBuffer();
           const vao = gl.createVertexArray();
           gl.bindVertexArray(vao);
@@ -293,7 +363,6 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
           gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
           gl.enableVertexAttribArray(0);
           gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-          const palette = new Float32Array(MAX_STOPS * 3);
 
           const resize = () => {
             const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -305,24 +374,16 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
 
           const drawGl = () => {
             const s = cfgRef.current;
-            const stops = s.night ? DARK_STOPS : LIGHT_STOPS;
-            unwrapHues(stops.map(c => toOklch(hexToRgb(c)))).forEach((v, i) => palette.set(v, i * 3));
+            const phase = ((elapsedMs % PHASE_PERIOD_MS) / PHASE_PERIOD_MS) * Math.PI * 2;
+            const morph = computeMorph(elapsedMs);
             gl.viewport(0, 0, canvas.width, canvas.height);
             gl.useProgram(prog);
             gl.bindVertexArray(vao);
             gl.uniform2f(u.uResolution, canvas.width, canvas.height);
-            gl.uniform1f(u.uTime, clock);
+            gl.uniform1f(u.uPhase, phase);
+            gl.uniform1f(u.uMorph, morph);
             gl.uniform1f(u.uReveal, computeReveal());
-            gl.uniform3fv(u.uStops, palette);
-            gl.uniform1i(u.uStopCount, stops.length);
-            gl.uniform1f(u.uAmplitude, s.night ? 1.15 : 1.05);
-            gl.uniform1f(u.uBlend, s.night ? 0.72 : 0.78);
-            gl.uniform1f(u.uHeight, s.night ? (s.quiet ? 0.44 : 0.54) : s.quiet ? 0.42 : 0.50);
-            gl.uniform1f(u.uScale, s.night ? 0.95 : 0.90);
-            gl.uniform1f(u.uGlow, s.night ? (s.quiet ? 0.68 : 0.86) : s.quiet ? 0.58 : 0.76);
-            gl.uniform1f(u.uBrightness, s.night ? 1.06 : 0.94);
-            gl.uniform1i(u.uLayers, s.night ? 3 : 2);
-            gl.uniform1f(u.uOpacity, s.night ? (s.quiet ? 0.74 : 0.96) : s.quiet ? 0.46 : 0.70);
+            gl.uniform1f(u.uIntensity, s.quiet ? 0.68 : 1.0);
             gl.uniform1f(u.uLightMode, s.night ? 0 : 1);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
           };
@@ -330,11 +391,11 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
           const tick = now => {
             if (disposed) return;
             const s = cfgRef.current;
-            const dt = last ? Math.min(0.05, Math.max(0.001, (now - last) / 1000)) : 1 / 60;
+            const dtMs = last ? Math.min(50, Math.max(1, now - last)) : 16.6;
             last = now;
             if (!s.still && !systemReduced) {
-              clock += dt * (s.quiet ? 0.42 : 0.58);
-              revealElapsedRef.current = Math.min(INTRO_SECONDS, revealElapsedRef.current + dt);
+              elapsedMs += dtMs;
+              revealElapsedRef.current = Math.min(INTRO_SECONDS, revealElapsedRef.current + dtMs / 1000);
             }
             drawGl();
             if (!s.still && !systemReduced && !document.hidden) {
@@ -360,7 +421,7 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
       }
     }
 
-    // Canvas 2D northern-lights curtain fallback (keeps smooth opening sweep & wave flow)
+    // Canvas 2D fallback (identical 3-lobe top-canopy geometry + OLED/studio melt)
     let ctx2d = null;
     try {
       ctx2d = canvas.getContext('2d');
@@ -379,20 +440,28 @@ export default function AuroraCanvas({ night = false, quiet = false, still = fal
     const tick2d = now => {
       if (disposed) return;
       const s = cfgRef.current;
-      const dt = last ? Math.min(0.05, Math.max(0.001, (now - last) / 1000)) : 1 / 60;
+      const dtMs = last ? Math.min(50, Math.max(1, now - last)) : 16.6;
       last = now;
       if (!s.still && !systemReduced) {
-        clock += dt;
-        revealElapsedRef.current = Math.min(INTRO_SECONDS, revealElapsedRef.current + dt);
+        elapsedMs += dtMs;
+        revealElapsedRef.current = Math.min(INTRO_SECONDS, revealElapsedRef.current + dtMs / 1000);
       }
-      drawAuroraRibbonFallback(ctx2d, canvas.width, canvas.height, s.night, s.quiet, clock, computeReveal());
+      drawCanopy2D(ctx2d, canvas.width, canvas.height, s.night, s.quiet, elapsedMs, computeReveal());
       if (!s.still && !systemReduced && !document.hidden) {
         raf = requestAnimationFrame(tick2d);
       }
     };
 
     resize2d();
-    drawAuroraRibbonFallback(ctx2d, canvas.width, canvas.height, cfgRef.current.night, cfgRef.current.quiet, 0, computeReveal());
+    drawCanopy2D(
+      ctx2d,
+      canvas.width,
+      canvas.height,
+      cfgRef.current.night,
+      cfgRef.current.quiet,
+      elapsedMs,
+      computeReveal(),
+    );
     if (!cfgRef.current.still && !systemReduced) {
       raf = requestAnimationFrame(tick2d);
     }

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { GlassButton, GlassCard } from '../components/GlassPrimitives.jsx';
-import { VolumeIcon } from '../components/Icons.jsx';
+import { PlusIcon, VolumeIcon } from '../components/Icons.jsx';
 import ThinkingOrb from '../components/ThinkingOrb.jsx';
 
 const STARTERS = [
@@ -84,14 +84,33 @@ export default function ChatScreen({
   }, [messages.length, pendingThinking, reducedMotion]);
 
   return (
-    <div className="tab-enter mx-auto flex w-full max-w-[680px] flex-col gap-3 px-4 pb-4 pt-2">
+    <div className="tab-enter mx-auto flex w-full max-w-[680px] flex-col gap-3.5 px-4 pb-4 pt-2">
       {messages.length === 0 ? (
-        <GlassCard className="space-y-3">
-          <h2 className="text-xl font-semibold text-[var(--ink)]">How can I help?</h2>
-          <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            Ask a question, set a daily or one-time reminder, or attach a datesheet — 100% private on this phone.
-          </p>
-          <div className="flex flex-wrap gap-2 pt-1">
+        <div className="flex flex-col items-center">
+          <GlassCard className="relative w-full space-y-2.5 rounded-[28px] px-5 py-4 text-center">
+            <h2 className="text-xl font-semibold tracking-tight text-[var(--ink)]">How can I help?</h2>
+            <p className="mx-auto max-w-[44ch] text-xs leading-relaxed text-[var(--ink-soft)]">
+              Ask a question, set a daily or one-time reminder, or attach a datesheet — 100% private on this phone.
+            </p>
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-[var(--glass-border)] bg-[var(--ink)]/70 shadow-xs"
+            />
+          </GlassCard>
+
+          {/* Curved Hairline Node Connector Hub matching reference video */}
+          <div className="relative flex w-full flex-col items-center" aria-hidden="true">
+            <div className="h-6 w-px bg-[var(--ink-muted)]/35" />
+            <div className="glass-surface flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink-soft)]">
+              <PlusIcon size={16} />
+            </div>
+            <svg viewBox="0 0 280 24" className="h-5 w-64 text-[var(--ink-muted)]/35">
+              <path d="M 140 0 C 140 14, 48 8, 48 24" fill="none" stroke="currentColor" strokeWidth="1.2" />
+              <path d="M 140 0 C 140 14, 232 8, 232 24" fill="none" stroke="currentColor" strokeWidth="1.2" />
+            </svg>
+          </div>
+
+          <div className="flex w-full flex-wrap items-center justify-center gap-2">
             {STARTERS.map(s => (
               <GlassButton
                 key={s.label}
@@ -103,7 +122,7 @@ export default function ChatScreen({
               </GlassButton>
             ))}
           </div>
-        </GlassCard>
+        </div>
       ) : null}
 
       <div className="space-y-3">
@@ -112,7 +131,7 @@ export default function ChatScreen({
           if (isMine) {
             return (
               <div key={msg.id} className="flex justify-end">
-                <div className="glass-surface glass-surface-selected max-w-[85%] rounded-[24px] rounded-br-[8px] px-4 py-3">
+                <div className="glass-surface glass-surface-selected max-w-[85%] rounded-[26px] rounded-br-[8px] px-4 py-3">
                   <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--accent)]">
                     You
                   </div>
@@ -139,7 +158,7 @@ export default function ChatScreen({
                   reducedMotion={reducedMotion}
                 />
               </div>
-              <div className="glass-surface max-w-[84%] flex-1 rounded-[24px] rounded-tl-[8px] px-4 py-3">
+              <div className="glass-surface max-w-[84%] flex-1 rounded-[26px] rounded-tl-[8px] px-4 py-3">
                 <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-[var(--rose)]">
                   Task AI
                 </div>
@@ -147,7 +166,7 @@ export default function ChatScreen({
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   <GlassButton
                     variant="ghost"
-                    className="min-h-10 px-3 py-1 text-xs"
+                    className="min-h-10 rounded-full px-3 py-1 text-xs"
                     onClick={() => onReadAloudToggle(msg.id)}
                   >
                     <VolumeIcon size={14} />
@@ -155,7 +174,7 @@ export default function ChatScreen({
                   </GlassButton>
                   <GlassButton
                     variant="ghost"
-                    className="min-h-10 px-3 py-1 text-xs"
+                    className="min-h-10 rounded-full px-3 py-1 text-xs"
                     onClick={() => onRememberMessage(msg.text)}
                   >
                     <span>Remember</span>
@@ -166,16 +185,25 @@ export default function ChatScreen({
           );
         })}
 
+        {/* Signature Scanning Reticle Thinking Frame matching reference video */}
         {pendingThinking ? (
-          <div className="inline-flex items-center gap-2.5 self-start rounded-full glass-surface px-4 py-2">
-            <ThinkingOrb
-              size={34}
-              style="Listening"
-              animated
-              night={Boolean(state.night)}
-              reducedMotion={reducedMotion}
-            />
-            <span className="text-sm font-medium text-[var(--ink)]">Thinking…</span>
+          <div className="flex justify-center py-3">
+            <div className="glass-surface relative flex w-full max-w-[260px] flex-col items-center justify-center rounded-[26px] px-6 py-6">
+              <span className="glass-reticle-corner left-3 top-3 rounded-tl-lg border-l-2 border-t-2" aria-hidden="true" />
+              <span className="glass-reticle-corner right-3 top-3 rounded-tr-lg border-r-2 border-t-2" aria-hidden="true" />
+              <span className="glass-reticle-corner bottom-3 left-3 rounded-bl-lg border-b-2 border-l-2" aria-hidden="true" />
+              <span className="glass-reticle-corner bottom-3 right-3 rounded-br-lg border-b-2 border-r-2" aria-hidden="true" />
+              <ThinkingOrb
+                size={68}
+                style="Listening"
+                animated
+                night={Boolean(state.night)}
+                reducedMotion={reducedMotion}
+              />
+              <span className="mt-2.5 text-xs font-medium tracking-wide text-[var(--ink-soft)]">
+                Thinking…
+              </span>
+            </div>
           </div>
         ) : null}
       </div>

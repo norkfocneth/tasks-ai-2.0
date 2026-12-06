@@ -278,6 +278,11 @@ test('renders Home, Light/Dark themes, Captured Lock In, and zero Focus Mode / C
     assert.ok(openOrbStage, 'HomeScreen must render open free-floating Orb stage');
     assert.equal(openOrbStage.querySelector('[data-orb-style]')?.dataset.orbStyle, 'Listening');
     assert.ok(ctx.rootEl.querySelector('[data-opening-aurora="true"]'), 'App launch must render descending Aurora opening sweep');
+    const openingSeq = ctx.rootEl.querySelector('[data-opening-sequence="true"]');
+    assert.ok(openingSeq, 'App launch must render Netflix-style Orb -> Task AI opening choreography');
+    assert.ok(openingSeq.querySelector('.opening-orb-hero [data-orb-style]'), 'Opening sequence must show hero Orb first');
+    assert.ok(openingSeq.querySelector('.opening-netflix-wordmark')?.textContent.includes('TASK AI'), 'Opening sequence must reveal TASK AI wordmark');
+    assert.ok(ctx.rootEl.querySelector('.glass-subpanel'), 'Home brief card must render video-matched recessed frosted subpanel');
     assert.ok(ctx.rootEl.querySelector('[data-aurora-intro="true"]'), 'AuroraCanvas must enable cold-launch intro reveal');
     assert.ok(!ctx.rootEl.textContent.includes('Supported Tasks & Capabilities'), 'Home must omit promo Capabilities card');
     assert.equal(findButtonByText(ctx.rootEl, 'Tasks & Habits'), undefined, 'Home must omit 4-card Quick Actions grid');

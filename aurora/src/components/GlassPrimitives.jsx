@@ -16,7 +16,7 @@ export function GlassCard({ children, className = '', selected = false, onClick,
     <Tag
       type={onClick ? 'button' : undefined}
       onClick={onClick}
-      className={`glass-surface rounded-[24px] p-4 text-left ${
+      className={`glass-surface rounded-[28px] p-4 text-left ${
         selected ? 'glass-surface-selected' : ''
       } ${onClick ? 'pressable w-full' : ''} ${className}`}
       {...props}
@@ -289,11 +289,11 @@ const DOCK_TABS = [
 
 export function GlassDock({ route, onSelect }) {
   return (
-    <nav aria-label="Primary navigation" className="mx-auto w-full max-w-[680px] px-3.5 pb-2 pt-1">
+    <nav aria-label="Primary navigation" className="mx-auto w-full max-w-[680px] px-3.5 pb-2 pt-0.5">
       <ArcGlassContainer
         variant="dock"
         role="tablist"
-        innerClassName="grid grid-cols-5 items-center gap-1 px-2 py-1.5"
+        innerClassName="grid grid-cols-5 items-center gap-1 px-1.5 py-1.5"
       >
         {DOCK_TABS.map(({ id, label, Icon }) => {
           const active = route === id;
@@ -304,13 +304,13 @@ export function GlassDock({ route, onSelect }) {
               role="tab"
               aria-selected={active}
               onClick={() => onSelect(id)}
-              className={`pressable flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-full px-1 py-1 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+              className={`pressable flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-[24px] px-1 py-1 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                 active
                   ? 'glass-surface glass-surface-selected text-[var(--accent)] font-semibold'
                   : 'text-[var(--ink-muted)]'
               }`}
             >
-              <Icon size={19} />
+              <Icon size={18} />
               <span className="truncate leading-tight">{label}</span>
             </button>
           );

@@ -58,6 +58,7 @@ export default function App({ initialRoute = 'home' }) {
   const [notice, setNotice] = useState(null);
   const [draft, setDraft] = useState('');
   const [voiceDraft, setVoiceDraft] = useState(false);
+  const [introDone, setIntroDone] = useState(false);
   const noticeTimerRef = useRef(null);
 
   const systemReducedMotion = useMemo(() => {
@@ -65,6 +66,15 @@ export default function App({ initialRoute = 'home' }) {
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }, []);
   const reducedMotion = systemReducedMotion || insets.animatorsEnabled === false;
+
+  useEffect(() => {
+    if (reducedMotion) {
+      setIntroDone(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => setIntroDone(true), 2050);
+    return () => clearTimeout(timer);
+  }, [reducedMotion]);
 
   // Apply theme, reduced-motion, and safe-area inset CSS variables
   useEffect(() => {
@@ -312,35 +322,65 @@ export default function App({ initialRoute = 'home' }) {
         still={reducedMotion}
       />
 
-      {/* Cold-launch descending Aurora curtain sweep */}
+      {/* Cold-launch descending Aurora curtain sweep & Netflix-style Orb -> Task AI opening choreography */}
       {!reducedMotion ? (
-        <div
-          aria-hidden="true"
-          data-opening-aurora="true"
-          className="aurora-opening-curtain pointer-events-none fixed inset-x-0 top-0 z-20 h-[44vh]"
-        />
+        <>
+          <div
+            aria-hidden="true"
+            data-opening-aurora="true"
+            className="aurora-opening-curtain pointer-events-none fixed inset-x-0 top-0 z-20 h-[44vh]"
+          />
+          {!introDone ? (
+            <div
+              aria-hidden="true"
+              data-opening-sequence="true"
+              className="opening-stage pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-center px-6 text-center"
+            >
+              <div className="opening-orb-hero flex flex-col items-center">
+                <ThinkingOrb
+                  size={112}
+                  style={state.orbStyle || 'Listening'}
+                  animated
+                  night={Boolean(state.night)}
+                  reducedMotion={false}
+                />
+              </div>
+
+              <div className="opening-wordmark-wrap mt-5 flex flex-col items-center">
+                <span className="opening-netflix-wordmark text-[38px] font-extrabold uppercase tracking-[0.06em]">
+                  TASK AI
+                </span>
+                <span className="opening-netflix-ribbon mt-2 h-[2px] w-44 rounded-full" />
+              </div>
+
+              <p className="opening-tagline mt-3 text-[11px] font-semibold uppercase tracking-[0.26em] text-[var(--ink-muted)]">
+                Private · Voice · On-Device
+              </p>
+            </div>
+          ) : null}
+        </>
       ) : null}
 
-      {/* Persistent Top Header */}
+      {/* Floating Glass Top Capsule Header matching reference video */}
       <header className="relative z-10 mx-auto flex w-full max-w-[680px] items-center justify-between px-4 py-2">
         <button
           type="button"
           aria-label="Menu"
           onClick={() => setDialog('menu')}
-          className="glass-surface pressable inline-flex h-12 w-12 items-center justify-center rounded-full text-[var(--ink)]"
+          className="glass-surface pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-[var(--ink)]"
         >
-          <MenuIcon size={20} />
+          <MenuIcon size={19} />
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="glass-surface flex items-center gap-2 rounded-full px-3.5 py-1.5">
           <ThinkingOrb
-            size={28}
+            size={24}
             style={state.orbStyle || 'Listening'}
             animated
             night={Boolean(state.night)}
             reducedMotion={reducedMotion}
           />
-          <span className="text-[22px] font-bold tracking-tight text-[var(--ink)]">
+          <span className="text-[17px] font-bold tracking-tight text-[var(--ink)]">
             Task <span className="text-[var(--rose)]">AI</span>
           </span>
         </div>
@@ -349,9 +389,9 @@ export default function App({ initialRoute = 'home' }) {
           type="button"
           aria-label={state.night ? 'Switch to light theme' : 'Switch to night theme'}
           onClick={() => nativeBridge.setNight(!state.night)}
-          className="glass-surface pressable inline-flex h-12 w-12 items-center justify-center rounded-full text-[var(--ink)]"
+          className="glass-surface pressable inline-flex h-11 w-11 items-center justify-center rounded-full text-[var(--ink)]"
         >
-          {state.night ? <SunIcon size={20} /> : <MoonIcon size={20} />}
+          {state.night ? <SunIcon size={19} /> : <MoonIcon size={19} />}
         </button>
       </header>
 
@@ -482,56 +522,60 @@ export default function App({ initialRoute = 'home' }) {
             </div>
           ) : null}
 
-          <ArcGlassContainer variant="composer" innerClassName="flex items-center gap-1 px-2 py-1">
-            <button
-              type="button"
-              aria-label="Attach up to five images"
-              disabled={Boolean(state.busy) || photos.length >= 5}
-              onClick={nativeBridge.pickImages}
-              className="pressable inline-flex h-12 w-11 shrink-0 items-center justify-center rounded-full text-[var(--ink-soft)] disabled:opacity-40"
-            >
-              <ImageIcon size={20} />
-            </button>
+          <ArcGlassContainer variant="composer" innerClassName="flex items-center gap-2">
+            <div className="glass-surface flex min-w-0 flex-1 items-center gap-1 rounded-[28px] px-2 py-1">
+              <button
+                type="button"
+                aria-label="Attach up to five images"
+                disabled={Boolean(state.busy) || photos.length >= 5}
+                onClick={nativeBridge.pickImages}
+                className="pressable inline-flex h-11 w-10 shrink-0 items-center justify-center rounded-full text-[var(--ink-soft)] disabled:opacity-40"
+              >
+                <ImageIcon size={19} />
+              </button>
 
-            <button
-              type="button"
-              aria-label="Live voice conversation"
-              disabled={Boolean(state.busy)}
-              onClick={nativeBridge.openLiveVoice}
-              className="pressable inline-flex h-12 w-11 shrink-0 items-center justify-center rounded-full text-[var(--ink-soft)] disabled:opacity-40"
-            >
-              <MicIcon size={20} />
-            </button>
+              <textarea
+                aria-label="Message Task AI"
+                rows={1}
+                value={draft}
+                onFocus={scrollFocusedFieldIntoView}
+                onChange={e => {
+                  const next = e.target.value.slice(0, 1600);
+                  setDraft(next);
+                  if (!next.trim()) setVoiceDraft(false);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder="Message Task AI..."
+                className="max-h-28 min-w-0 flex-1 resize-none bg-transparent py-2.5 pr-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+            </div>
 
-            <textarea
-              aria-label="Message Task AI"
-              rows={1}
-              value={draft}
-              onFocus={scrollFocusedFieldIntoView}
-              onChange={e => {
-                const next = e.target.value.slice(0, 1600);
-                setDraft(next);
-                if (!next.trim()) setVoiceDraft(false);
-              }}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-              placeholder="Message Task AI..."
-              className="max-h-28 flex-1 resize-none bg-transparent py-2.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-            />
+            <div className="glass-surface flex shrink-0 items-center gap-0.5 rounded-[28px] p-1">
+              <button
+                type="button"
+                aria-label="Live voice conversation"
+                disabled={Boolean(state.busy)}
+                onClick={nativeBridge.openLiveVoice}
+                className="pressable inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--ink-soft)] disabled:opacity-40"
+              >
+                <MicIcon size={19} />
+              </button>
 
-            <button
-              type="button"
-              aria-label="Send message"
-              disabled={Boolean(state.busy) || (!draft.trim() && photos.length === 0)}
-              onClick={handleSend}
-              className="pressable inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-[var(--rose)] disabled:opacity-35"
-            >
-              <SendIcon size={20} />
-            </button>
+              <button
+                type="button"
+                aria-label="Send message"
+                disabled={Boolean(state.busy) || (!draft.trim() && photos.length === 0)}
+                onClick={handleSend}
+                className="pressable inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)] shadow-sm disabled:bg-transparent disabled:text-[var(--ink-muted)] disabled:shadow-none disabled:opacity-40"
+              >
+                <SendIcon size={18} />
+              </button>
+            </div>
           </ArcGlassContainer>
         </div>
       ) : null}

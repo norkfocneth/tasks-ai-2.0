@@ -232,7 +232,7 @@ class MainActivity : ComponentActivity(), BridgeHostCallbacks {
                     controller.isAppearanceLightStatusBars = !night
                     controller.isAppearanceLightNavigationBars = !night
                     rootContainer.setBackgroundColor(
-                        if (night) Color.parseColor("#060913") else Color.parseColor("#F3F8FE")
+                        if (night) Color.parseColor("#000000") else Color.parseColor("#EEF3FA")
                     )
                 }
             }
