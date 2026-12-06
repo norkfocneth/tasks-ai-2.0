@@ -1140,11 +1140,13 @@ internal object VoicePackManager {
         var sum = 0.0
         val end = minOf(samples.size, offset + count)
         for (i in offset until end) {
-            val v = samples[i].toDouble()
+            val raw = samples[i]
+            val v = if (raw.isFinite()) raw.toDouble() else 0.0
             sum += v * v
         }
         val rms = kotlin.math.sqrt(sum / (end - offset).coerceAtLeast(1))
-        return (rms * 3.4).toFloat().coerceIn(0.08f, 1.0f)
+        val scaled = (rms * 3.4).toFloat()
+        return if (scaled.isFinite()) scaled.coerceIn(0.08f, 1.0f) else 0.08f
     }
 
     fun isNeuralPlaying(): Boolean = synchronized(playbackLock) {
@@ -1187,7 +1189,7 @@ internal object VoicePackManager {
             .mapNotNull { normalizeForPack(it, kind).takeIf { s -> s.isNotBlank() } }
     }
 
-    private sealed class PcmFrame {
+    internal sealed class PcmFrame {
         data class Audio(val samples: FloatArray, val clauseIndex: Int = -1) : PcmFrame()
         data class Pause(val durationMs: Int) : PcmFrame()
     }
@@ -1352,12 +1354,35 @@ internal object VoicePackManager {
         }
     }
 
-    private fun generateClauseWithTts(
+    internal fun createSherpaSliceCallback(
+        clauseIdx: Int,
+        myToken: Long,
+        synthActive: AtomicBoolean,
+        frameChannel: Channel<PcmFrame>,
+    ): SherpaTtsSliceCallback = SherpaTtsSliceCallback(
+        playbackToken,
+        myToken,
+        synthActive,
+    ) { copy ->
+        if (frameChannel.trySend(PcmFrame.Audio(copy, clauseIdx)).isFailure) {
+            if (playbackToken.get() != myToken || !synthActive.get()) {
+                return@SherpaTtsSliceCallback false
+            }
+            val sent = runCatching {
+                runBlocking { frameChannel.send(PcmFrame.Audio(copy, clauseIdx)) }
+            }.isSuccess
+            sent && playbackToken.get() == myToken && synthActive.get()
+        } else {
+            true
+        }
+    }
+
+    internal fun generateClauseWithTts(
         tts: OfflineTts,
         spec: VoicePackSpec,
         clause: String,
         effectiveSpeed: Float,
-        onSlice: (FloatArray) -> Int,
+        callback: SherpaTtsSliceCallback,
     ) = if (spec.kind == PackKind.SUPERTONIC) {
         val genCfg = GenerationConfig(
             silenceScale = 0.2f,
@@ -1366,9 +1391,9 @@ internal object VoicePackManager {
             numSteps = 5,
             extra = mapOf("lang" to "en"),
         )
-        tts.generateWithConfigAndCallback(clause, genCfg, onSlice)
+        tts.generateWithConfigAndCallback(clause, genCfg, callback)
     } else {
-        tts.generateWithCallback(clause, spec.defaultSpeakerId, effectiveSpeed, onSlice)
+        tts.generateWithCallback(clause, spec.defaultSpeakerId, effectiveSpeed, callback)
     }
 
     private suspend fun synthesizeAndStreamClauses(
@@ -1529,30 +1554,9 @@ internal object VoicePackManager {
         synthActive: AtomicBoolean,
         frameChannel: Channel<PcmFrame>,
     ) {
-        var streamedAny = false
-        val generated = generateClauseWithTts(tts, spec, clause, effectiveSpeed) { slice ->
-            if (playbackToken.get() != myToken || !synthActive.get()) {
-                0
-            } else {
-                if (slice.isNotEmpty()) {
-                    streamedAny = true
-                    val copy = slice.copyOf()
-                    if (frameChannel.trySend(PcmFrame.Audio(copy, clauseIdx)).isFailure) {
-                        if (playbackToken.get() != myToken || !synthActive.get()) {
-                            return@generateClauseWithTts 0
-                        }
-                        val sent = runCatching {
-                            runBlocking { frameChannel.send(PcmFrame.Audio(copy, clauseIdx)) }
-                        }.isSuccess
-                        if (!sent || playbackToken.get() != myToken || !synthActive.get()) {
-                            return@generateClauseWithTts 0
-                        }
-                    }
-                }
-                if (playbackToken.get() != myToken || !synthActive.get()) 0 else 1
-            }
-        }
-        if (!streamedAny && generated.samples.isNotEmpty() && playbackToken.get() == myToken && synthActive.get()) {
+        val callback = createSherpaSliceCallback(clauseIdx, myToken, synthActive, frameChannel)
+        val generated = generateClauseWithTts(tts, spec, clause, effectiveSpeed, callback)
+        if (!callback.hasStreamed() && generated.samples.isNotEmpty() && playbackToken.get() == myToken && synthActive.get()) {
             frameChannel.send(PcmFrame.Audio(generated.samples, clauseIdx))
         }
         if (pauseAfterMs > 0L && playbackToken.get() == myToken && synthActive.get()) {

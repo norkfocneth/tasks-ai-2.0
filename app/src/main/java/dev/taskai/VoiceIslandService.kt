@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -41,6 +42,7 @@ class VoiceIslandService : Service() {
     @Volatile private var bars: IslandBars? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: Job? = null
+    private val sessionGeneration = AtomicLong(0L)
     private val done = AtomicBoolean(false)
     private var recording = false
     private var labelView: android.widget.TextView? = null
@@ -165,10 +167,13 @@ class VoiceIslandService : Service() {
         recording = true
         updateState("Listening. Tap again when done.", IslandBars.Mode.LISTENING, mic = true)
         launchResult.value = true
+        val myGen = sessionGeneration.incrementAndGet()
+        session?.cancel()
         session = scope.launch {
             val app = application as TaskApp
             var continueLoop: Boolean
             do {
+                if (sessionGeneration.get() != myGen) break
                 continueLoop = false
                 done.set(false)
                 recording = true
@@ -178,18 +183,27 @@ class VoiceIslandService : Service() {
                     val wantInstant = (hasSysMic && appearance.getBoolean(OfflineVoice.PREF_INSTANT_MIC, true)) || !OfflineVoice.ready(app)
                     val transcript = if (wantInstant && hasSysMic) {
                         try {
-                            OfflineVoice.captureWithSystemMic(app, done::get, null) { level ->
-                                bars?.sample(level)
+                            OfflineVoice.captureWithSystemMic(
+                                app,
+                                { done.get() || sessionGeneration.get() != myGen },
+                                null,
+                            ) { level ->
+                                if (sessionGeneration.get() == myGen) bars?.sample(level)
                             }.trim()
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (e: Exception) {
-                            if (!OfflineVoice.ready(app)) throw e
-                            OfflineVoice.captureAndTranscribe(app, done::get, { level ->
-                                bars?.sample(level)
-                            }) {
+                        } catch (t: Throwable) {
+                            if (sessionGeneration.get() != myGen) break
+                            if (!OfflineVoice.ready(app)) throw t
+                            OfflineVoice.captureAndTranscribe(
+                                app,
+                                { done.get() || sessionGeneration.get() != myGen },
+                                { level ->
+                                    if (sessionGeneration.get() == myGen) bars?.sample(level)
+                                },
+                            ) {
                                 android.os.Handler(mainLooper).post {
-                                    if (session?.isActive == true && recording) {
+                                    if (sessionGeneration.get() == myGen && session?.isActive == true && recording) {
                                         recording = false
                                         updateState("Transcribing…", IslandBars.Mode.BUSY)
                                     }
@@ -197,11 +211,15 @@ class VoiceIslandService : Service() {
                             }.trim()
                         }
                     } else {
-                        OfflineVoice.captureAndTranscribe(app, done::get, { level ->
-                            bars?.sample(level)
-                        }) {
+                        OfflineVoice.captureAndTranscribe(
+                            app,
+                            { done.get() || sessionGeneration.get() != myGen },
+                            { level ->
+                                if (sessionGeneration.get() == myGen) bars?.sample(level)
+                            },
+                        ) {
                             android.os.Handler(mainLooper).post {
-                                if (session?.isActive == true && recording) {
+                                if (sessionGeneration.get() == myGen && session?.isActive == true && recording) {
                                     recording = false
                                     updateState("Transcribing…", IslandBars.Mode.BUSY)
                                 }
@@ -209,13 +227,16 @@ class VoiceIslandService : Service() {
                         }.trim()
                     }
                     ensureActive()
+                    if (sessionGeneration.get() != myGen) break
                     check(transcript.isNotBlank()) { "No speech recognized. Tap to try again." }
                     if (transcript.trim().trimEnd('.', '!', '।').lowercase() in
                         setOf("stop", "bye", "good bye", "goodbye", "shut down", "shutdown", "stop listening", "band karo", "bas karo", "बंद करो")
                     ) {
-                        latestTranscript = ""
-                        periodDraft = null
-                        updateState("Voice session closed.", IslandBars.Mode.IDLE)
+                        if (sessionGeneration.get() == myGen) {
+                            latestTranscript = ""
+                            periodDraft = null
+                            updateState("Voice session closed.", IslandBars.Mode.IDLE)
+                        }
                         break
                     }
                     latestTranscript = transcript.take(1600)
@@ -248,6 +269,8 @@ class VoiceIslandService : Service() {
                                 java.time.ZonedDateTime.now(),
                             )
                         }.getOrNull()
+                        ensureActive()
+                        if (sessionGeneration.get() != myGen) break
                         turnMood = offlineBrain?.detectedMood ?: "NEUTRAL"
                         val smartReply = offlineBrain?.reply?.takeIf { it.isNotBlank() }
                         if (offlineBrain?.markDoneItem != null) {
@@ -327,6 +350,8 @@ class VoiceIslandService : Service() {
                             else "I heard you. Your transcript is ready in Chat."
                         }
                     }
+                    ensureActive()
+                    if (sessionGeneration.get() != myGen) break
                     speechInitialized = true
                     val isLiveLoop = appearance.getBoolean(IslandAppearance.LIVE_LOOP, false)
                     val enableBargeIn = isLiveLoop && appearance.getBoolean(IslandAppearance.BARGE_IN, false)
@@ -336,13 +361,17 @@ class VoiceIslandService : Service() {
                             val bargeJob = if (enableBargeIn) {
                                 launch {
                                     OfflineVoice.monitorSpeechBargeIn(app) {
-                                        bargedIn = true
-                                        speech.stop()
+                                        if (sessionGeneration.get() == myGen) {
+                                            bargedIn = true
+                                            speech.stop()
+                                        }
                                     }
                                 }
                             } else null
                             try {
-                                speech.sayBlocking(reply, mood = turnMood) { lvl -> bars?.sample(lvl) }
+                                speech.sayBlocking(reply, mood = turnMood) { lvl ->
+                                    if (sessionGeneration.get() == myGen) bars?.sample(lvl)
+                                }
                             } finally {
                                 bargeJob?.cancel()
                             }
@@ -350,29 +379,41 @@ class VoiceIslandService : Service() {
                     } else {
                         speech.say(reply, mood = turnMood)
                     }
-                    val transcriptNote = latestTranscript.takeIf(String::isNotBlank)?.let { "\nTranscript: $it" }.orEmpty()
-                    updateState(
-                        reply + if (spoken) transcriptNote else "\nInstall a Hindi or English offline voice to hear replies.$transcriptNote",
-                        IslandBars.Mode.IDLE,
-                    )
-                    if (isLiveLoop && (bargedIn || (command == null && spoken))) {
+                    if (sessionGeneration.get() == myGen) {
+                        val transcriptNote = latestTranscript.takeIf(String::isNotBlank)?.let { "\nTranscript: $it" }.orEmpty()
+                        updateState(
+                            reply + if (spoken) transcriptNote else "\nInstall a Hindi or English offline voice to hear replies.$transcriptNote",
+                            IslandBars.Mode.IDLE,
+                        )
+                    }
+                    if (sessionGeneration.get() == myGen && isLiveLoop && (bargedIn || (command == null && spoken))) {
                         continueLoop = true
                         delay(180)
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
-                    updateState(e.message ?: "Voice session failed. Tap to retry.", IslandBars.Mode.IDLE)
                 } catch (_: LinkageError) {
-                    updateState("Voice engine could not load on this phone. Try Phone TTS in Voice Studio.", IslandBars.Mode.IDLE)
+                    if (sessionGeneration.get() == myGen) {
+                        updateState("Voice engine could not load on this phone. Try Phone TTS in Voice Studio.", IslandBars.Mode.IDLE)
+                    }
+                } catch (t: Throwable) {
+                    if (sessionGeneration.get() == myGen) {
+                        updateState(
+                            t.message?.takeIf { it.isNotBlank() } ?: "Voice session failed. Tap to retry.",
+                            IslandBars.Mode.IDLE,
+                        )
+                    }
                 } finally {
-                    recording = false
+                    if (sessionGeneration.get() == myGen) {
+                        recording = false
+                    }
                 }
-            } while (continueLoop && scope.isActive)
+            } while (continueLoop && scope.isActive && sessionGeneration.get() == myGen)
         }
     }
 
     private fun cancelVoice() {
+        sessionGeneration.incrementAndGet()
         done.set(true)
         session?.cancel()
         session = null

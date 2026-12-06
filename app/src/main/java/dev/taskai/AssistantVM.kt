@@ -254,8 +254,11 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
                 block()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                notice.value = e.localizedMessage?.take(180) ?: "Operation failed. Please retry."
+            } catch (t: Throwable) {
+                notice.value = (t.localizedMessage ?: t.message)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(180)
+                    ?: "Operation failed. Please retry."
             } finally {
                 busy.value = false
             }
@@ -598,8 +601,11 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 replySink?.complete(null)
                 throw e
-            } catch (e: Exception) {
-                val err = e.localizedMessage?.take(180) ?: "Operation failed. Please retry."
+            } catch (t: Throwable) {
+                val err = (t.localizedMessage ?: t.message)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(180)
+                    ?: "Operation failed. Please retry."
                 notice.value = err
                 replySink?.complete(err)
             } finally {
@@ -656,6 +662,7 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
                     onMood(out.mood)
                     flow {
                         val sb = StringBuilder()
+                        var streamFailed = false
                         try {
                             out.tokenFlow.collect { chunk ->
                                 if (chunk.isNotEmpty()) {
@@ -663,9 +670,19 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
                                     emit(chunk)
                                 }
                             }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            streamFailed = true
+                            if (sb.isEmpty() && out.fallbackText.isNotBlank()) {
+                                sb.append(out.fallbackText)
+                                emit(out.fallbackText)
+                            }
                         } finally {
                             withContext(NonCancellable) {
-                                val finalReply = sb.toString().trim().ifBlank { out.fallbackText }
+                                val finalReply = sb.toString().trim().ifBlank {
+                                    if (streamFailed) out.fallbackText.ifBlank { "Could not complete that reply." } else out.fallbackText
+                                }
                                 if (finalReply.isNotBlank()) {
                                     app.add("Assistant", finalReply)
                                     onFinalText(finalReply)
@@ -679,9 +696,12 @@ class AssistantVM(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             busy.value = false
             throw e
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             busy.value = false
-            val err = e.localizedMessage?.take(180) ?: "Operation failed. Please retry."
+            val err = (t.localizedMessage ?: t.message)
+                ?.takeIf { it.isNotBlank() }
+                ?.take(180)
+                ?: "Operation failed. Please retry."
             notice.value = err
             onFinalText(err)
             flowOf(err)

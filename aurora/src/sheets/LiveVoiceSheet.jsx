@@ -20,11 +20,13 @@ export default function LiveVoiceSheet({
   if (!voiceState?.open) return null;
 
   const phase = voiceState.phase || 'IDLE';
-  const audioLevel = Math.min(1, Math.max(0.06, Number(voiceState.audioLevel || 0)));
-  const canStartVoice =
-    Boolean(voiceState.hasMicPermission) &&
-    ((Boolean(voiceState.instantMic) && Boolean(voiceState.systemMicAvailable)) ||
-      Boolean(voiceState.whisperReady));
+  const rawLevel = Number(voiceState.audioLevel || 0);
+  const audioLevel = Number.isFinite(rawLevel) ? Math.min(1, Math.max(0.06, rawLevel)) : 0.06;
+  const hasVoiceEngine =
+    (Boolean(voiceState.instantMic) && Boolean(voiceState.systemMicAvailable)) ||
+    Boolean(voiceState.whisperReady);
+  const canStartVoice = Boolean(voiceState.hasMicPermission) && hasVoiceEngine;
+  const primaryDisabled = Boolean(voiceState.hasMicPermission) && !hasVoiceEngine && phase === 'IDLE';
 
   const sttBadge =
     voiceState.instantMic && voiceState.systemMicAvailable
@@ -41,7 +43,9 @@ export default function LiveVoiceSheet({
       : phase === 'SPEAKING'
         ? 'Interrupt'
         : phase === 'IDLE'
-          ? 'Start Talking'
+          ? voiceState.hasMicPermission
+            ? 'Start Talking'
+            : 'Allow Mic & Start'
           : 'Stop';
 
   return (
@@ -176,7 +180,7 @@ export default function LiveVoiceSheet({
           <GlassButton
             variant="primary"
             className="flex-1"
-            disabled={!canStartVoice}
+            disabled={primaryDisabled}
             onClick={onPrimaryAction}
           >
             {primaryLabel}

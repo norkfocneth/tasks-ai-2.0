@@ -429,7 +429,7 @@ internal object WebUiStateMapper {
             .put("customTtsFormat", customTtsConfig.format)
             .put("customTtsHasApiKey", customTtsConfig.hasApiKey)
             .put("customTtsKeyHint", customTtsConfig.keyHint)
-            .put("ttsSpeed", prefs.getFloat(IslandSpeech.SPEED_KEY, 1.06f).coerceIn(0.85f, 1.35f).toDouble())
+            .put("ttsSpeed", finiteDouble(prefs.getFloat(IslandSpeech.SPEED_KEY, 1.06f).coerceIn(0.85f, 1.35f).toDouble(), 1.06))
             .put("ttsSelectedVoice", prefs.getString(IslandSpeech.VOICE_KEY, "").orEmpty())
             .put("reminderPlaybackResult", reminderPlaybackResult)
     }
@@ -452,7 +452,7 @@ internal object WebUiStateMapper {
             .put("open", state.open)
             .put("phase", state.phase.name)
             .put("statusText", state.statusText)
-            .put("audioLevel", state.audioLevel.toDouble())
+            .put("audioLevel", finiteDouble(state.audioLevel.toDouble(), 0.0).coerceIn(0.0, 1.0))
             .put("lastUserText", state.lastUserText)
             .put("lastReplyText", state.lastReplyText)
             .put("partialText", state.partialText)
@@ -504,12 +504,15 @@ internal object WebUiStateMapper {
         animatorsEnabled: Boolean,
     ): JSONObject =
         JSONObject()
-            .put("top", topDp.toDouble())
-            .put("bottom", bottomDp.toDouble())
-            .put("left", leftDp.toDouble())
-            .put("right", rightDp.toDouble())
-            .put("imeBottom", imeBottomDp.toDouble())
+            .put("top", finiteDouble(topDp.toDouble(), 0.0))
+            .put("bottom", finiteDouble(bottomDp.toDouble(), 0.0))
+            .put("left", finiteDouble(leftDp.toDouble(), 0.0))
+            .put("right", finiteDouble(rightDp.toDouble(), 0.0))
+            .put("imeBottom", finiteDouble(imeBottomDp.toDouble(), 0.0))
             .put("animatorsEnabled", animatorsEnabled)
+
+    private fun finiteDouble(value: Double, fallback: Double): Double =
+        if (value.isFinite()) value else fallback
 
     fun buildNavigateJson(
         route: String? = null,

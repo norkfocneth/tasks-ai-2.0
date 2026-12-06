@@ -1,8 +1,18 @@
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**
+-keep class dev.taskai.SherpaTtsSliceCallback { *; }
+-keep interface dev.taskai.SherpaTtsSliceCallback$SliceForwarder { *; }
+-keepclassmembers class * implements kotlin.jvm.functions.Function1 {
+    public java.lang.Integer invoke(float[]);
+    public java.lang.Object invoke(java.lang.Object);
+}
 -keep class dev.ffmpegkit.whisper.** { *; }
 -dontwarn dev.ffmpegkit.whisper.**
 -keep class dev.taskai.LlamaBridge** { *; }
+-keep interface dev.taskai.LlamaBridge$StreamCallback { *; }
+-keepclassmembers class * implements dev.taskai.LlamaBridge$StreamCallback {
+    public boolean onChunk(java.lang.String);
+}
 -keepattributes JavascriptInterface
 -keep class dev.taskai.TaskAiBridge { *; }
 -keepclassmembers class dev.taskai.TaskAiBridge {

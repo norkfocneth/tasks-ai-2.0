@@ -566,6 +566,21 @@ test('Settings, all 9 OrbStyles, Voice Studio, Live Voice, Proposal -> App Picke
       ),
     );
 
+    // Live Voice Sheet keeps primary permission button clickable when mic permission is missing & guards NaN audioLevel
+    await ctx.receive('voiceState', {
+      ...uiMod.createInitialVoiceState(),
+      open: true,
+      phase: 'IDLE',
+      hasMicPermission: false,
+      systemMicAvailable: false,
+      whisperReady: false,
+      audioLevel: Number.NaN,
+    });
+    const allowBtn = findButtonByText(ctx.rootEl.querySelector('[aria-label="Live Local Voice"]'), 'Allow Mic & Start');
+    assert.ok(allowBtn && !allowBtn.disabled);
+    await clickEl(allowBtn);
+    assert.ok(ctx.mock.getCalls().some(c => c.method === 'liveVoicePrimaryAction'));
+
     // Live Voice Sheet displays activeLlmLabel and activeTtsLabel dynamically
     await ctx.receive('voiceState', {
       ...uiMod.createInitialVoiceState(),

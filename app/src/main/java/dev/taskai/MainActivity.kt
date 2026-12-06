@@ -386,7 +386,11 @@ class MainActivity : ComponentActivity(), BridgeHostCallbacks {
     }
 
     override fun requestMicPermission() {
-        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        runCatching {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }.onFailure {
+            vm.notice.value = "Open Android Settings → Apps → Task AI → Permissions and allow Microphone."
+        }
     }
 
     override fun requestExactAlarmPermission() {

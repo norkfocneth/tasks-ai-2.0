@@ -430,8 +430,14 @@ class TaskWebBridge(
         observerJobs += scope.launch {
             stateTrigger.collect {
                 if (!uiReady.get()) return@collect
-                val json = buildCurrentStateJsonString()
-                evaluateReceive("state", json)
+                try {
+                    val json = buildCurrentStateJsonString()
+                    evaluateReceive("state", json)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Protect main lifecycleScope observer from transient serialization errors.
+                }
             }
         }
 
@@ -440,17 +446,23 @@ class TaskWebBridge(
             var lastPushMs = 0L
             liveVoice.state.collect { voiceState ->
                 if (!uiReady.get()) return@collect
-                val now = System.currentTimeMillis()
-                val prev = lastPushed
-                val onlyLevelChanged = prev != null &&
-                    prev.copy(audioLevel = voiceState.audioLevel) == voiceState &&
-                    prev.audioLevel != voiceState.audioLevel
-                if (onlyLevelChanged && now - lastPushMs < 45L) {
-                    return@collect
+                try {
+                    val now = System.currentTimeMillis()
+                    val prev = lastPushed
+                    val onlyLevelChanged = prev != null &&
+                        prev.copy(audioLevel = voiceState.audioLevel) == voiceState &&
+                        prev.audioLevel != voiceState.audioLevel
+                    if (onlyLevelChanged && now - lastPushMs < 45L) {
+                        return@collect
+                    }
+                    lastPushed = voiceState
+                    lastPushMs = now
+                    evaluateReceive("voiceState", WebUiStateMapper.buildVoiceStateJson(voiceState).toString())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Never allow a single voice state serialization issue to crash the Activity.
                 }
-                lastPushed = voiceState
-                lastPushMs = now
-                evaluateReceive("voiceState", WebUiStateMapper.buildVoiceStateJson(voiceState).toString())
             }
         }
 
@@ -458,7 +470,7 @@ class TaskWebBridge(
             vm.notice.collect { msg ->
                 if (msg.isNotBlank()) {
                     if (vm.notice.value == msg) vm.notice.value = ""
-                    emitNotice(msg)
+                    runCatching { emitNotice(msg) }
                 }
             }
         }
@@ -466,21 +478,31 @@ class TaskWebBridge(
         observerJobs += scope.launch {
             vm.spokenAcknowledgement.collect { ack ->
                 if (ack > 0L) {
-                    val audio = appContext.getSystemService(AudioManager::class.java)
-                    val notifications = appContext.getSystemService(NotificationManager::class.java)
-                    val filter = notifications?.currentInterruptionFilter
-                    if (audio?.ringerMode == AudioManager.RINGER_MODE_NORMAL &&
-                        (filter == NotificationManager.INTERRUPTION_FILTER_ALL ||
-                            filter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
-                    ) {
-                        val reader = IslandSpeech(appContext)
-                        try {
-                            reader.sayBlocking("Good job! I've marked that reminder done.")
-                        } finally {
-                            reader.close()
+                    try {
+                        // Do not compete with LiveVoiceController while a live voice session is active.
+                        if (!liveVoice.state.value.open) {
+                            val audio = appContext.getSystemService(AudioManager::class.java)
+                            val notifications = appContext.getSystemService(NotificationManager::class.java)
+                            val filter = notifications?.currentInterruptionFilter
+                            if (audio?.ringerMode == AudioManager.RINGER_MODE_NORMAL &&
+                                (filter == NotificationManager.INTERRUPTION_FILTER_ALL ||
+                                    filter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
+                            ) {
+                                val reader = IslandSpeech(appContext)
+                                try {
+                                    reader.sayBlocking("Good job! I've marked that reminder done.")
+                                } finally {
+                                    reader.close()
+                                }
+                            }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        // TTS failure must not crash the UI bridge.
+                    } finally {
+                        vm.spokenAcknowledgement.compareAndSet(ack, 0L)
                     }
-                    vm.spokenAcknowledgement.compareAndSet(ack, 0L)
                 }
             }
         }

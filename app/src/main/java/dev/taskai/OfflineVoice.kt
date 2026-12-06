@@ -184,6 +184,9 @@ internal object OfflineVoice {
     fun hasMicPermission(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    private fun safeAudioLevel(raw: Float, minVal: Float = 0.0f): Float =
+        if (raw.isFinite()) raw.coerceIn(minVal, 1.0f) else minVal
+
     /** Fast turn capture using Android built-in SpeechRecognizer with 1450ms partial stabilization tail. */
     suspend fun captureWithSystemMic(
         context: Context,
@@ -202,13 +205,18 @@ internal object OfflineVoice {
             var latestPartial = ""
             var lastPartialChangedMs = 0L
             var earlyStopped = false
+            var stopSentAtMs = 0L
+            var forceResolveAfterStop: (() -> Unit)? = null
             val stopWatcher = launch {
                 while (isActive) {
                     delay(60)
                     val nowMs = System.currentTimeMillis()
-                    if (stopped() || (!earlyStopped && latestPartial.length >= 2 && lastPartialChangedMs > 0L && nowMs - lastPartialChangedMs >= 1450L)) {
+                    if (!earlyStopped && (stopped() || (latestPartial.length >= 2 && lastPartialChangedMs > 0L && nowMs - lastPartialChangedMs >= 1450L))) {
                         earlyStopped = true
+                        stopSentAtMs = nowMs
                         runCatching { recognizerRef?.stopListening() }
+                    } else if (earlyStopped && stopSentAtMs > 0L && nowMs - stopSentAtMs >= 2500L) {
+                        forceResolveAfterStop?.invoke()
                         break
                     }
                 }
@@ -240,11 +248,15 @@ internal object OfflineVoice {
                             }
                         }
                     }
+                    forceResolveAfterStop = {
+                        finishSuccess(latestPartial)
+                    }
                     recognizer.setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) = Unit
                         override fun onBeginningOfSpeech() = onLevel(0.35f)
                         override fun onRmsChanged(rmsdB: Float) {
-                            onLevel(((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f))
+                            val normalized = if (rmsdB.isFinite()) (rmsdB + 2f) / 12f else 0.05f
+                            onLevel(safeAudioLevel(normalized, minVal = 0.05f))
                         }
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
                         override fun onEndOfSpeech() = onLevel(0f)
@@ -355,13 +367,21 @@ internal object OfflineVoice {
     ) = withContext(Dispatchers.IO) {
         if (!hasMicPermission(context)) return@withContext
         delay(650)
-        val vad = createSileroVad(context, threshold = 0.78f, minSilenceSec = 0.25f, minSpeechSec = 0.22f)
-        val minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val vad = runCatching {
+            createSileroVad(context, threshold = 0.78f, minSilenceSec = 0.25f, minSpeechSec = 0.22f)
+        }.getOrNull()
+        val minBuffer = runCatching {
+            AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        }.getOrDefault(-1)
         if (minBuffer <= 0) {
             runCatching { vad?.release() }
             return@withContext
         }
-        val recorder = openRecorder(maxOf(4096, minBuffer))
+        val recorder = runCatching { openRecorder(maxOf(4096, minBuffer)) }.getOrNull()
+        if (recorder == null) {
+            runCatching { vad?.release() }
+            return@withContext
+        }
         var suppression: NoiseSuppressor? = null
         var echoCanceler: AcousticEchoCanceler? = null
         try {
@@ -408,6 +428,10 @@ internal object OfflineVoice {
                     speechFrames = 0
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Mic contention or OEM AudioRecord restrictions must never crash live speech playback.
         } finally {
             runCatching {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
@@ -469,7 +493,7 @@ internal object OfflineVoice {
                     }
                     val rms = kotlin.math.sqrt(energy / samples)
                     if (rms > peakRms) peakRms = rms
-                    onLevel((rms / 2800).toFloat().coerceIn(0f, 1f))
+                    onLevel(safeAudioLevel((rms / 2800).toFloat()))
 
                     endpoint.frame(rms, samples)
                     val vadActive = if (vad != null && samples == VAD_FRAME_SAMPLES) {

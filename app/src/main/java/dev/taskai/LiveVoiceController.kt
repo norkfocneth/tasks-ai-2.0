@@ -4,17 +4,24 @@ import android.app.NotificationManager
 import android.content.Context
 import android.media.AudioManager
 import android.speech.SpeechRecognizer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class LiveVoicePhase { IDLE, LISTENING, TRANSCRIBING, THINKING, SPEAKING }
 
@@ -52,6 +59,7 @@ class LiveVoiceController(
     private var speech: IslandSpeech? = null
     private var loopJob: Job? = null
     private var downloadJob: Job? = null
+    private val sessionGeneration = AtomicLong(0L)
 
     @Volatile private var loopRunning = false
     @Volatile private var stopCurrentMic = false
@@ -72,7 +80,7 @@ class LiveVoiceController(
         val hasMic = runCatching { OfflineVoice.hasMicPermission(appContext) }.getOrDefault(false)
         val selected = OfflineVoice.selected(appContext)
         val whisperReady = OfflineVoice.ready(appContext, selected)
-        val instant = systemMic && prefs.getBoolean(OfflineVoice.PREF_INSTANT_MIC, true)
+        val instant = systemMic && (!whisperReady || prefs.getBoolean(OfflineVoice.PREF_INSTANT_MIC, true))
         val autoLoop = prefs.getBoolean(VoicePackManager.PREF_LIVE_LOOP, true)
         val bargeIn = prefs.getBoolean(VoicePackManager.PREF_BARGE_IN, false)
         val llmReady = LocalLlmEngine.isEnabled(appContext)
@@ -184,6 +192,7 @@ class LiveVoiceController(
     }
 
     fun endSession() {
+        sessionGeneration.incrementAndGet()
         stopCurrentMic = true
         loopRunning = false
         loopJob?.cancel()
@@ -272,18 +281,22 @@ class LiveVoiceController(
         speech = null
     }
 
+    private fun safeLevel(lvl: Float): Float =
+        if (lvl.isFinite()) lvl.coerceIn(0f, 1f) else 0f
+
     private fun startLoop() {
+        val myGen = sessionGeneration.incrementAndGet()
         loopJob?.cancel()
         stopCurrentMic = false
         loopRunning = true
-        val activeSpeech = ensureSpeech()
+        val activeSpeech = runCatching { ensureSpeech() }.getOrNull()
 
         loopJob = scope.launch {
             var emptyTurns = 0
             try {
                 // Speak opening greeting cleanly BEFORE opening SpeechRecognizer/AudioRecord
                 // so the microphone never picks up and transcribes Task AI's own greeting.
-                if (!greetedSession) {
+                if (!greetedSession && activeSpeech != null && sessionGeneration.get() == myGen) {
                     greetedSession = true
                     val audioMgr = appContext.getSystemService(AudioManager::class.java)
                     val notifMgr = appContext.getSystemService(NotificationManager::class.java)
@@ -294,47 +307,61 @@ class LiveVoiceController(
                     if (audible) {
                         val cleanName = currentUserName?.trim()?.takeIf { it.isNotBlank() }
                         val greeting = if (cleanName != null) "Hi $cleanName, I'm listening." else "Hi, I'm listening."
-                        _state.update {
-                            it.copy(
-                                phase = LiveVoicePhase.SPEAKING,
-                                statusText = greeting,
-                                lastReplyText = greeting,
-                            )
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update {
+                                it.copy(
+                                    phase = LiveVoicePhase.SPEAKING,
+                                    statusText = greeting,
+                                    lastReplyText = greeting,
+                                )
+                            }
                         }
-                        activeSpeech.sayBlocking(greeting, mood = "NEUTRAL") { lvl ->
-                            _state.update { it.copy(audioLevel = lvl) }
+                        try {
+                            activeSpeech.sayBlocking(greeting, mood = "NEUTRAL") { lvl ->
+                                if (sessionGeneration.get() == myGen) {
+                                    _state.update { it.copy(audioLevel = safeLevel(lvl)) }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            // Do not abort listening if the optional greeting fails to synthesize.
                         }
-                        if (!loopRunning) return@launch
+                        if (!loopRunning || sessionGeneration.get() != myGen) return@launch
+                        // Let audio HAL finish releasing output before opening SpeechRecognizer/AudioRecord.
+                        delay(120)
                     }
                 }
 
-                while (loopRunning) {
+                while (loopRunning && isActive && sessionGeneration.get() == myGen) {
                     val snapshot = _state.value
                     val useInstant = snapshot.instantMic && snapshot.systemMicAvailable
                     if (!snapshot.hasMicPermission || (!useInstant && !snapshot.whisperReady)) {
-                        loopRunning = false
+                        if (sessionGeneration.get() == myGen) loopRunning = false
                         break
                     }
                     stopCurrentMic = false
-                    _state.update {
-                        it.copy(
-                            phase = LiveVoicePhase.LISTENING,
-                            partialText = "",
-                            statusText = if (useInstant) {
-                                "Listening (Instant Mode) — speak naturally…"
-                            } else {
-                                "Listening with Silero VAD — speak in Hinglish or English…"
-                            },
-                        )
+                    if (sessionGeneration.get() == myGen) {
+                        _state.update {
+                            it.copy(
+                                phase = LiveVoicePhase.LISTENING,
+                                partialText = "",
+                                statusText = if (useInstant) {
+                                    "Listening (Instant Mode) — speak naturally…"
+                                } else {
+                                    "Listening with Silero VAD — speak in Hinglish or English…"
+                                },
+                            )
+                        }
                     }
 
                     val transcript = try {
                         if (useInstant) {
                             OfflineVoice.captureWithSystemMic(
                                 context = appContext,
-                                stopped = { stopCurrentMic || !loopRunning },
+                                stopped = { stopCurrentMic || !loopRunning || sessionGeneration.get() != myGen },
                                 onPartial = { partial ->
-                                    if (partial.isNotBlank()) {
+                                    if (partial.isNotBlank() && sessionGeneration.get() == myGen) {
                                         _state.update {
                                             it.copy(
                                                 partialText = partial,
@@ -344,29 +371,36 @@ class LiveVoiceController(
                                     }
                                 },
                             ) { lvl ->
-                                _state.update { it.copy(audioLevel = lvl) }
+                                if (sessionGeneration.get() == myGen) {
+                                    _state.update { it.copy(audioLevel = safeLevel(lvl)) }
+                                }
                             }.trim()
                         } else {
                             OfflineVoice.captureAndTranscribe(
                                 context = appContext,
-                                stopped = { stopCurrentMic || !loopRunning },
+                                stopped = { stopCurrentMic || !loopRunning || sessionGeneration.get() != myGen },
                                 onLevel = { lvl ->
-                                    _state.update { it.copy(audioLevel = lvl) }
+                                    if (sessionGeneration.get() == myGen) {
+                                        _state.update { it.copy(audioLevel = safeLevel(lvl)) }
+                                    }
                                 },
                                 onDecode = {
-                                    _state.update {
-                                        it.copy(
-                                            phase = LiveVoicePhase.TRANSCRIBING,
-                                            statusText = "Decoding speech…",
-                                        )
+                                    if (sessionGeneration.get() == myGen) {
+                                        _state.update {
+                                            it.copy(
+                                                phase = LiveVoicePhase.TRANSCRIBING,
+                                                statusText = "Decoding speech…",
+                                            )
+                                        }
+                                        scope.launch { IslandSpeech.playSoftAckChime() }
                                     }
-                                    scope.launch { IslandSpeech.playSoftAckChime() }
                                 },
                             ).trim()
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        if (sessionGeneration.get() != myGen) break
                         if (useInstant && _state.value.whisperReady) {
                             _state.update {
                                 it.copy(
@@ -374,43 +408,54 @@ class LiveVoiceController(
                                     statusText = "System Mic unavailable offline — switching to Offline Whisper…",
                                 )
                             }
+                            delay(80)
                             continue
                         }
                         _state.update {
-                            it.copy(statusText = e.message ?: "No clear speech detected — tap Start Talking to speak.")
+                            it.copy(statusText = t.message ?: "Voice input unavailable — tap Start Talking or System Mic.")
                         }
                         loopRunning = false
                         break
                     }
 
+                    if (sessionGeneration.get() != myGen) break
+
                     if (transcript.isBlank()) {
                         emptyTurns++
                         if (!_state.value.autoLoop || emptyTurns >= 2) {
-                            _state.update {
-                                it.copy(statusText = "No speech heard — tap Start Talking whenever ready.")
+                            if (sessionGeneration.get() == myGen) {
+                                _state.update {
+                                    it.copy(statusText = "No speech heard — tap Start Talking whenever ready.")
+                                }
+                                loopRunning = false
                             }
-                            loopRunning = false
                             break
                         }
-                        _state.update {
-                            it.copy(
-                                statusText = "Didn't catch that — speak now…",
-                                partialText = "",
-                            )
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update {
+                                it.copy(
+                                    statusText = "Didn't catch that — speak now…",
+                                    partialText = "",
+                                )
+                            }
                         }
                         delay(40)
                         continue
                     }
                     emptyTurns = 0
 
+                    if (sessionGeneration.get() != myGen) break
                     _state.update { it.copy(lastUserText = transcript, partialText = "") }
                     val normalizedEnd = transcript.trim().trimEnd('.', '!', '।').lowercase()
                     if (normalizedEnd in END_PHRASES) {
-                        _state.update { it.copy(statusText = "Live voice ended.") }
-                        loopRunning = false
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update { it.copy(statusText = "Live voice ended.") }
+                            loopRunning = false
+                        }
                         break
                     }
 
+                    if (sessionGeneration.get() != myGen) break
                     _state.update {
                         it.copy(
                             phase = LiveVoicePhase.THINKING,
@@ -420,52 +465,99 @@ class LiveVoiceController(
                     }
 
                     var replyMood = vm.latestMood.value
-                    val streamedFlow = vm.streamVoiceReply(
-                        raw = transcript,
-                        onMood = { replyMood = it },
-                        onFinalText = { finalTxt ->
-                            _state.update { it.copy(lastReplyText = finalTxt) }
-                        },
-                    )
+                    val streamedFlow = try {
+                        vm.streamVoiceReply(
+                            raw = transcript,
+                            onMood = { replyMood = it },
+                            onFinalText = { finalTxt ->
+                                if (sessionGeneration.get() == myGen) {
+                                    _state.update { it.copy(lastReplyText = finalTxt) }
+                                }
+                            },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update { it.copy(statusText = t.message ?: "Could not generate a reply.") }
+                            loopRunning = false
+                        }
+                        break
+                    }
                     if (streamedFlow == null) {
-                        _state.update { it.copy(statusText = "Tap Start Talking for your next turn.") }
-                        loopRunning = false
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update { it.copy(statusText = "Tap Start Talking for your next turn.") }
+                            loopRunning = false
+                        }
                         break
                     }
 
                     var interrupted = false
-                    coroutineScope {
-                        val bargeJob = if (_state.value.bargeIn && loopRunning) {
-                            launch {
-                                OfflineVoice.monitorSpeechBargeIn(appContext) {
-                                    interrupted = true
-                                    vm.bargeIn()
-                                    activeSpeech.stop()
+                    try {
+                        coroutineScope {
+                            val bargeJob = if (_state.value.bargeIn && loopRunning && sessionGeneration.get() == myGen) {
+                                launch {
+                                    runCatching {
+                                        OfflineVoice.monitorSpeechBargeIn(appContext) {
+                                            if (sessionGeneration.get() == myGen) {
+                                                interrupted = true
+                                                vm.bargeIn()
+                                                activeSpeech?.stop()
+                                            }
+                                        }
+                                    }
+                                }
+                            } else null
+                            val flowCollected = AtomicBoolean(false)
+                            val trackedFlow = flow {
+                                flowCollected.set(true)
+                                streamedFlow.collect { emit(it) }
+                            }
+                            try {
+                                activeSpeech?.speakStreamed(
+                                    clauses = trackedFlow,
+                                    mood = replyMood,
+                                    onFirstAudio = {
+                                        if (sessionGeneration.get() == myGen) {
+                                            _state.update {
+                                                it.copy(
+                                                    phase = LiveVoicePhase.SPEAKING,
+                                                    statusText = "Speaking…",
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onAudioLevel = { lvl ->
+                                        if (sessionGeneration.get() == myGen) {
+                                            _state.update { it.copy(audioLevel = safeLevel(lvl)) }
+                                        }
+                                    },
+                                )
+                            } finally {
+                                bargeJob?.cancel()
+                                if (!flowCollected.get()) {
+                                    // Drain flow cleanly so AssistantVM saves reply text and resets busy even on early TTS exit.
+                                    if (currentCoroutineContext().isActive) {
+                                        withContext(NonCancellable) {
+                                            runCatching { streamedFlow.collect { } }
+                                        }
+                                    } else {
+                                        runCatching { streamedFlow.collect { } }
+                                    }
                                 }
                             }
-                        } else null
-                        try {
-                            activeSpeech.speakStreamed(
-                                clauses = streamedFlow,
-                                mood = replyMood,
-                                onFirstAudio = {
-                                    _state.update {
-                                        it.copy(
-                                            phase = LiveVoicePhase.SPEAKING,
-                                            statusText = "Speaking…",
-                                        )
-                                    }
-                                },
-                                onAudioLevel = { lvl ->
-                                    _state.update { it.copy(audioLevel = lvl) }
-                                },
-                            )
-                        } finally {
-                            bargeJob?.cancel()
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (sessionGeneration.get() == myGen) {
+                            _state.update { it.copy(statusText = t.message ?: "Voice playback interrupted.") }
+                            loopRunning = false
+                        }
+                        break
                     }
 
-                    if (!loopRunning) break
+                    if (!loopRunning || sessionGeneration.get() != myGen) break
                     if (interrupted) {
                         _state.update { it.copy(statusText = "Interrupted — listening…") }
                         delay(40)
@@ -479,17 +571,30 @@ class LiveVoiceController(
                     delay(40)
                 }
             } catch (e: CancellationException) {
-                vm.bargeIn()
-                activeSpeech.stop()
+                if (sessionGeneration.get() == myGen) {
+                    vm.bargeIn()
+                    activeSpeech?.stop()
+                }
                 throw e
+            } catch (t: Throwable) {
+                if (sessionGeneration.get() == myGen) {
+                    vm.bargeIn()
+                    activeSpeech?.stop()
+                    _state.update { it.copy(statusText = t.message ?: "Voice session paused — tap Start Talking to retry.") }
+                }
             } finally {
-                loopRunning = false
-                _state.update {
-                    it.copy(
-                        phase = LiveVoicePhase.IDLE,
-                        audioLevel = 0f,
-                        partialText = "",
-                    )
+                if (sessionGeneration.get() == myGen) {
+                    loopRunning = false
+                    if (loopJob === currentCoroutineContext()[Job]) {
+                        loopJob = null
+                    }
+                    _state.update {
+                        it.copy(
+                            phase = LiveVoicePhase.IDLE,
+                            audioLevel = 0f,
+                            partialText = "",
+                        )
+                    }
                 }
             }
         }

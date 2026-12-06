@@ -182,15 +182,19 @@ internal class IslandSpeech(private val context: Context) {
         clearPlaybackInternal()
         synchronized(playbackLock) {
             if (stopRequested.get()) return false
-            prepareTtsVoice(useHindi, voiceName)
-            applyTunedProsody(mood)
-            chunks.forEachIndexed { idx, clause ->
-                val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                if (engine.speak(clause, mode, null, "island-reply-$idx") == TextToSpeech.ERROR) return false
-                if (idx < chunks.lastIndex) {
-                    engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "island-reply-$idx-pause")
+            val ok = runCatching {
+                prepareTtsVoice(useHindi, voiceName)
+                applyTunedProsody(mood)
+                chunks.forEachIndexed { idx, clause ->
+                    val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                    if (engine.speak(clause, mode, null, "island-reply-$idx") == TextToSpeech.ERROR) return false
+                    if (idx < chunks.lastIndex) {
+                        engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "island-reply-$idx-pause")
+                    }
                 }
-            }
+                true
+            }.getOrDefault(false)
+            if (!ok) return false
         }
         return true
     }
@@ -241,51 +245,57 @@ internal class IslandSpeech(private val context: Context) {
                 activeAudioCallback = onAudioLevel
                 prepareTtsVoice(useHindi, voiceName)
                 applyTunedProsody(mood)
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        if (utteranceId?.startsWith(prefix) == true && !utteranceId.endsWith("-pause")) {
-                            onAudioLevel?.invoke(0.68f)
+                val queuedOk = runCatching {
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            if (utteranceId?.startsWith(prefix) == true && !utteranceId.endsWith("-pause")) {
+                                onAudioLevel?.invoke(0.68f)
+                            }
                         }
-                    }
 
-                    override fun onDone(utteranceId: String?) {
-                        if (utteranceId == lastId) {
-                            onAudioLevel?.invoke(0f)
-                            done.complete(true)
+                        override fun onDone(utteranceId: String?) {
+                            if (utteranceId == lastId) {
+                                onAudioLevel?.invoke(0f)
+                                done.complete(true)
+                            }
                         }
-                    }
 
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        if (utteranceId == null || utteranceId.startsWith(prefix)) {
-                            onAudioLevel?.invoke(0f)
-                            done.complete(false)
+                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                            if (utteranceId == null || utteranceId.startsWith(prefix)) {
+                                onAudioLevel?.invoke(0f)
+                                done.complete(false)
+                            }
                         }
-                    }
 
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId?.startsWith(prefix) == true) {
-                            onAudioLevel?.invoke(0f)
-                            done.complete(false)
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            if (utteranceId?.startsWith(prefix) == true) {
+                                onAudioLevel?.invoke(0f)
+                                done.complete(false)
+                            }
                         }
-                    }
 
-                    @Deprecated("Deprecated by Android")
-                    override fun onError(utteranceId: String?) {
-                        if (utteranceId?.startsWith(prefix) == true) {
-                            onAudioLevel?.invoke(0f)
-                            done.complete(false)
+                        @Deprecated("Deprecated by Android")
+                        override fun onError(utteranceId: String?) {
+                            if (utteranceId?.startsWith(prefix) == true) {
+                                onAudioLevel?.invoke(0f)
+                                done.complete(false)
+                            }
+                        }
+                    })
+                    chunks.forEachIndexed { idx, clause ->
+                        val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                        if (engine.speak(clause, mode, null, "$prefix-$idx") == TextToSpeech.ERROR) {
+                            return@runCatching false
+                        }
+                        if (idx < chunks.lastIndex) {
+                            engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "$prefix-$idx-pause")
                         }
                     }
-                })
-                chunks.forEachIndexed { idx, clause ->
-                    val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                    if (engine.speak(clause, mode, null, "$prefix-$idx") == TextToSpeech.ERROR) {
-                        done.complete(false)
-                        return false
-                    }
-                    if (idx < chunks.lastIndex) {
-                        engine.playSilentUtterance(CLAUSE_PAUSE_MS, TextToSpeech.QUEUE_ADD, "$prefix-$idx-pause")
-                    }
+                    true
+                }.getOrDefault(false)
+                if (!queuedOk) {
+                    done.complete(false)
+                    return false
                 }
             }
             return withTimeoutOrNull(45_000) { done.await() } ?: false
@@ -458,14 +468,17 @@ internal class IslandSpeech(private val context: Context) {
                     voicePreparedForHindi = useHindi
                 }
                 val id = "$prefix-$clauseIndex"
-                if (clauseIndex > 0 && pendingPauseMs > 0L) {
-                    engine.playSilentUtterance(pendingPauseMs, TextToSpeech.QUEUE_ADD, "$prefix-pause-$clauseIndex")
-                }
-                val mode = if (clauseIndex == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                lastQueuedId = id
-                clauseIndex++
-                pendingPauseMs = pauseAfterMs
-                if (engine.speak(spoken, mode, null, id) == TextToSpeech.ERROR) {
+                val spokeOk = runCatching {
+                    if (clauseIndex > 0 && pendingPauseMs > 0L) {
+                        engine.playSilentUtterance(pendingPauseMs, TextToSpeech.QUEUE_ADD, "$prefix-pause-$clauseIndex")
+                    }
+                    val mode = if (clauseIndex == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                    lastQueuedId = id
+                    clauseIndex++
+                    pendingPauseMs = pauseAfterMs
+                    engine.speak(spoken, mode, null, id) != TextToSpeech.ERROR
+                }.getOrDefault(false)
+                if (!spokeOk) {
                     done.complete(false)
                 }
             }

@@ -1216,4 +1216,56 @@ class VoicePackAndTtsTest {
             serverThread.interrupt()
         }
     }
+
+    @Test
+    fun nonFiniteAudioLevelsAndInsetsSerializeSafelyAndLiveVoicePermissionRetryWorks() {
+        val voiceJson = WebUiStateMapper.buildVoiceStateJson(
+            VoiceUiState(
+                open = true,
+                phase = LiveVoicePhase.LISTENING,
+                audioLevel = Float.NaN,
+            )
+        )
+        assertEquals(0.0, voiceJson.getDouble("audioLevel"), 0.0001)
+
+        val infVoiceJson = WebUiStateMapper.buildVoiceStateJson(
+            VoiceUiState(
+                open = true,
+                phase = LiveVoicePhase.SPEAKING,
+                audioLevel = Float.POSITIVE_INFINITY,
+            )
+        )
+        assertEquals(0.0, infVoiceJson.getDouble("audioLevel"), 0.0001)
+
+        val insetsJson = WebUiStateMapper.buildInsetsJson(
+            topDp = Float.NaN,
+            bottomDp = Float.NEGATIVE_INFINITY,
+            leftDp = 0f,
+            rightDp = 0f,
+            imeBottomDp = Float.NaN,
+            animatorsEnabled = true,
+        )
+        assertEquals(0.0, insetsJson.getDouble("top"), 0.0001)
+        assertEquals(0.0, insetsJson.getDouble("bottom"), 0.0001)
+        assertEquals(0.0, insetsJson.getDouble("imeBottom"), 0.0001)
+
+        val context = ctx()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        var micPrompts = 0
+        val controller = LiveVoiceController(
+            context = context,
+            vm = AssistantVM(context),
+            scope = scope,
+            onRequestMicPermission = { micPrompts++ },
+        )
+        try {
+            controller.open("Tester")
+            assertEquals(1, micPrompts)
+            controller.primaryAction()
+            assertEquals(2, micPrompts)
+        } finally {
+            controller.release()
+            scope.cancel()
+        }
+    }
 }
